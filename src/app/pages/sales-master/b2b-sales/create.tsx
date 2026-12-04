@@ -1,9 +1,9 @@
-// src/app/pages/sales-master/b2b-sales/create.tsx
+// src/app/pages/sales-master/b2b-sales/create.tsx(theme)
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
 import {
-  ArrowLeftIcon, BuildingOfficeIcon, CheckCircleIcon,
+  ArrowLeftIcon, BuildingOfficeIcon, CameraIcon, CheckCircleIcon,
   ClipboardDocumentListIcon, ClockIcon, CubeIcon,
   DocumentCheckIcon, MagnifyingGlassIcon, PauseIcon,
   PlayIcon, QrCodeIcon, TrashIcon, XMarkIcon,
@@ -19,6 +19,7 @@ import { Badge, Button, Card, Input, Table, THead, TBody, Tr, Th, Td, Textarea }
 import { DatePicker } from "@/components/shared/form/DatePicker";
 import { Combobox } from "@/components/shared/form/StyledCombobox";
 import { Get, Post } from "@/ApiHelper";
+import { isNativeApp, scanBarcodeWithCamera } from "@/utils/cameraBarcodeScanner";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // HOLD STORAGE
@@ -106,12 +107,21 @@ interface CartRow {
 // ═══════════════════════════════════════════════════════════════════════════
 // HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
+const ITEMS_PAGE_LIMIT = 50;
+
 const safeNum = (val: any): number => {
   if (val === null || val === undefined || val === "") return 0;
   const n = typeof val === "string" ? parseFloat(val) : val;
   return isNaN(n) ? 0 : n;
 };
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+const emptyCurrentItem = {
+  variantId: 0, itemName: "", hsnCode: "", barcode: "", unit: "",
+  quantity: "", rate: 0, taxSlab: "", availableStock: 0, isInterState: false,
+  basicAmount: "0.00", taxAmount: "0.00", netValue: "0.00",
+  cgst: "0.00", sgst: "0.00", igst: "0.00",
+};
 
 function ReadField({ label, value }: { label: string; value: string }) {
   return (
@@ -175,7 +185,7 @@ function BranchDetailsCard({ branch }: { branch: FranchiseBranch }) {
   );
 }
 
-// ── Item Pick Modal ────────────────────────────────────────────────────────
+// ── Item Pick Modal (server-side search + Load More) ───────────────────────
 function ItemPickModal({
   isOpen, onClose, onPick, toBranchId, addedVariantIds,
 }: {
@@ -188,37 +198,62 @@ function ItemPickModal({
   const [dq, setDq] = useState("");
   const [items, setItems] = useState<SourceItem[]>([]);
   const [loading, setLoading] = useState(false);
-  const [page, setPage] = useState(1);
-  const [total, setTotal] = useState(0);
-  const [hasNext, setHasNext] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<number | null>(null);
+  const reqIdRef = useRef(0);
 
   useEffect(() => {
-    const t = setTimeout(() => setDq(query), 300);
+    const t = setTimeout(() => setDq(query.trim()), 300);
     return () => clearTimeout(t);
   }, [query]);
 
-  const load = useCallback(async (p = 1) => {
+  // cursor null = fresh list, otherwise append next batch
+  const fetchItems = useCallback(async (search: string, cursor: number | null) => {
     if (!toBranchId) return;
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     try {
-      const params: any = { page: p, page_size: 50 };
-      if (dq) params.search = dq;
-      const res: any = await Get("pos/b2b-sales/my-branch-items/", params);
-      let rows: SourceItem[] = [];
-      if (res?.data?.results?.success) rows = res.data.results.data || [];
-      else if (res?.data?.success) rows = res.data.data || [];
-      else if (Array.isArray(res?.data)) rows = res.data;
-      setItems(rows);
+      const params: Record<string, any> = { limit: ITEMS_PAGE_LIMIT };
+      if (search) params.query = search;
+      if (cursor) params.after_id = cursor;
+      const res: any = await Get("pos/b2b-sales/my-branch-items-paged/", params);
+      if (reqId !== reqIdRef.current) return;
       const body = res?.data ?? res;
-      setTotal(body?.count ?? rows.length);
-      setHasNext(!!body?.next);
-      setPage(p);
-    } catch { toast.error("Could not load items."); }
-    finally { setLoading(false); }
-  }, [dq, toBranchId]);
+      const rows: SourceItem[] = body?.data || [];
+      setItems((prev) => (cursor ? [...prev, ...rows] : rows));
+      setHasMore(!!body?.has_more);
+      setNextCursor(body?.next_cursor ?? null);
+    } catch {
+      if (reqId !== reqIdRef.current) return;
+      toast.error("Could not load items.");
+    } finally {
+      if (reqId === reqIdRef.current) setLoading(false);
+    }
+  }, [toBranchId]);
 
-  useEffect(() => { if (isOpen) { setQuery(""); load(1); } }, [isOpen, load]);
-  useEffect(() => { if (isOpen) load(1); }, [dq, load]);
+  // modal close → reset everything
+  useEffect(() => {
+    if (!isOpen) {
+      setQuery("");
+      setDq("");
+      setItems([]);
+      setHasMore(false);
+      setNextCursor(null);
+    }
+  }, [isOpen]);
+
+  // modal open / search change → fresh first batch
+  useEffect(() => {
+    if (!isOpen) return;
+    fetchItems(dq, null);
+  }, [isOpen, dq, fetchItems]);
+
+  const handleLoadMore = () => {
+    if (loading || !hasMore || !nextCursor) return;
+    fetchItems(dq, nextCursor);
+  };
+
+  const loadedCount = items.reduce((s, it) => s + it.variants.length, 0);
 
   return (
     <Transition appear show={isOpen} as={Fragment}>
@@ -238,7 +273,7 @@ function ItemPickModal({
               <div className="flex items-center justify-between bg-primary px-5 py-4">
                 <div>
                   <h3 className="text-base font-bold text-white">Select Item Variant</h3>
-                  <p className="mt-0.5 text-xs text-white/70">{total} items available</p>
+                  <p className="mt-0.5 text-xs text-white/70">{loadedCount} loaded</p>
                 </div>
                 <Button onClick={onClose} variant="flat" isIcon
                   className="size-8 rounded-full text-white hover:bg-white/10">
@@ -248,16 +283,18 @@ function ItemPickModal({
               <div className="border-b border-gray-200 px-5 py-3 dark:border-dark-500">
                 <Input value={query} onChange={(e) => setQuery(e.target.value)}
                   prefix={<MagnifyingGlassIcon className="size-4" />}
-                  placeholder="Search item, barcode, size, color…"
+                  placeholder="Search item, HSN, barcode, size, color…"
                   classNames={{ input: "h-9 text-sm" }} autoFocus />
               </div>
               <div className="max-h-[55vh] overflow-y-auto overflow-x-auto">
-                {loading ? (
+                {loading && items.length === 0 ? (
                   <div className="flex items-center justify-center py-16">
                     <div className="size-8 animate-spin rounded-full border-2 border-primary border-t-transparent" />
                   </div>
                 ) : items.length === 0 ? (
-                  <div className="py-16 text-center text-sm text-gray-400">No items available.</div>
+                  <div className="py-16 text-center text-sm text-gray-400">
+                    {dq ? "No items match your search." : "No items available."}
+                  </div>
                 ) : (
                   <div className="min-w-full overflow-x-auto">
                     <Table hoverable className="w-full text-left">
@@ -281,13 +318,14 @@ function ItemPickModal({
                                   <Badge color="primary" variant="soft" className="text-xs font-semibold">✓ Added</Badge>
                                 ) : (
                                   <Button color="primary" className="h-7 rounded-md px-3 text-xs"
+                                    disabled={v.current_stock <= 0}
                                     onClick={() => { onPick(item, v); onClose(); }}>
                                     Select
                                   </Button>
                                 )}
                               </Td>
                               <Td className="font-medium text-gray-800 dark:text-dark-100">{item.item_name}</Td>
-                              <Td><Badge color="info" variant="soft" className="text-xs">{v.variant_label}</Badge></Td>
+                              <Td><Badge color="info" variant="soft" className="text-xs">{v.variant_label || v.display || "Default"}</Badge></Td>
                               <Td className="text-gray-600 dark:text-dark-200">{v.size || "—"}</Td>
                               <Td className="text-gray-600 dark:text-dark-200">{v.color || "—"}</Td>
                               <Td className="text-xs text-gray-500">{v.barcode || "—"}</Td>
@@ -309,13 +347,16 @@ function ItemPickModal({
                   </div>
                 )}
               </div>
-              {total > 50 && (
-                <div className="flex items-center justify-between border-t border-gray-200 px-5 py-3 dark:border-dark-500 text-sm text-gray-500 dark:text-dark-400">
-                  <span>{total} items</span>
-                  <div className="flex gap-2">
-                    <Button variant="outlined" className="h-7 px-3 text-xs" disabled={page <= 1} onClick={() => load(page - 1)}>Prev</Button>
-                    <Button variant="outlined" className="h-7 px-3 text-xs" disabled={!hasNext} onClick={() => load(page + 1)}>Next</Button>
-                  </div>
+              {hasMore && (
+                <div className="flex items-center justify-center border-t border-gray-200 px-5 py-3 dark:border-dark-500">
+                  <Button variant="outlined" className="h-8 gap-2 px-6 text-xs"
+                    disabled={loading} onClick={handleLoadMore}>
+                    {loading ? (
+                      <><span className="size-3.5 animate-spin rounded-full border-2 border-primary border-t-transparent" />Loading...</>
+                    ) : (
+                      "Load More"
+                    )}
+                  </Button>
                 </div>
               )}
               <div className="flex justify-end border-t border-gray-200 px-5 py-3 dark:border-dark-500">
@@ -432,17 +473,28 @@ function HoldListModal({
   );
 }
 
-// ── Inline Barcode Scanner ────────────────────────────────────────────────
+// ── Inline Barcode Scanner (backend exact-match + camera scan) ─────────────
 function InlineBarcodeScanner({
-  flatItems, toBranchId, onNeedParent,
+  toBranchId, onItemFound,
 }: {
-  flatItems: VariantOption[];
   toBranchId: number;
-  onItemSelected?: (v: VariantOption) => void;
-  onNeedParent: (v: VariantOption) => void;
+  onItemFound: (item: SourceItem, variant: VariantOption) => void;
 }) {
   const [barcodeValue, setBarcodeValue] = useState("");
   const [scanning, setScanning] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  const focusInput = () => {
+    setTimeout(() => wrapRef.current?.querySelector<HTMLInputElement>("input")?.focus(), 50);
+  };
+
+  useEffect(() => {
+    const t = setTimeout(
+      () => wrapRef.current?.querySelector<HTMLInputElement>("input")?.focus(),
+      300,
+    );
+    return () => clearTimeout(t);
+  }, []);
 
   const handleBarcodeSearch = async (barcode: string) => {
     const trimmed = barcode.trim();
@@ -450,41 +502,52 @@ function InlineBarcodeScanner({
     if (!toBranchId) {
       toast.error("Please select destination branch first.");
       setBarcodeValue("");
+      focusInput();
       return;
     }
     setScanning(true);
     try {
-      const localMatch = flatItems.find(
-        (item) => item.barcode && item.barcode.toLowerCase() === trimmed.toLowerCase(),
-      );
-      if (localMatch) {
-        if (localMatch.current_stock <= 0) toast.error("Item is out of stock.");
-        else { onNeedParent(localMatch); toast.success("✓ Item selected"); }
-        return;
-      }
-      const res: any = await Get("pos/b2b-sales/my-branch-items/", { search: trimmed });
-      let items: SourceItem[] = [];
-      if (res?.data?.results?.success) items = res.data.results.data || [];
-      else if (res?.data?.success) items = res.data.data || [];
-      else if (Array.isArray(res?.data)) items = res.data;
+      const res: any = await Get("pos/b2b-sales/my-branch-items-paged/", { barcode: trimmed, limit: 5 });
+      const body = res?.data ?? res;
+      const rows: SourceItem[] = body?.data || [];
 
-      const allVariants: VariantOption[] = items.flatMap((i) => i.variants);
-      const apiMatch = allVariants.find(
-        (i) => i.barcode && i.barcode.toLowerCase() === trimmed.toLowerCase(),
-      );
-      if (!apiMatch) toast.error(`No item with barcode "${trimmed}".`);
-      else if (apiMatch.current_stock <= 0) toast.error("Item is out of stock.");
-      else { onNeedParent(apiMatch); toast.success("✓ Item selected"); }
+      let foundItem: SourceItem | null = null;
+      let foundVariant: VariantOption | null = null;
+      for (const it of rows) {
+        const v = (it.variants || []).find(
+          (x) => x.barcode && x.barcode.toLowerCase() === trimmed.toLowerCase(),
+        );
+        if (v) { foundItem = it; foundVariant = v; break; }
+      }
+
+      if (!foundItem || !foundVariant) {
+        toast.error(`No in-stock item found with barcode "${trimmed}".`);
+      } else if ((foundVariant.current_stock || 0) <= 0) {
+        toast.error(`Item "${foundItem.item_name}" is out of stock.`);
+      } else {
+        onItemFound(foundItem, foundVariant);
+        toast.success(`✓ Item selected: ${foundItem.item_name}`);
+      }
     } catch {
-      toast.error("Barcode search failed.");
+      toast.error("Barcode search failed. Please try again.");
     } finally {
       setBarcodeValue("");
       setScanning(false);
+      focusInput();
+    }
+  };
+
+  const handleCameraScan = async () => {
+    try {
+      const v = await scanBarcodeWithCamera();
+      if (v) await handleBarcodeSearch(v);
+    } catch (e: any) {
+      if (!/cancel/i.test(String(e?.message || e))) toast.error(e?.message || "Camera scan failed");
     }
   };
 
   return (
-    <div className="flex items-center gap-2">
+    <div ref={wrapRef} className="flex items-center gap-2">
       <Input
         value={barcodeValue}
         onChange={(e) => setBarcodeValue(e.target.value)}
@@ -496,6 +559,12 @@ function InlineBarcodeScanner({
       />
       {scanning && (
         <div className="size-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+      )}
+      {isNativeApp() && (
+        <Button isIcon variant="outlined" className="size-9 rounded-lg"
+          title="Scan with camera" disabled={scanning} onClick={handleCameraScan}>
+          <CameraIcon className="size-4" />
+        </Button>
       )}
     </div>
   );
@@ -522,16 +591,10 @@ export default function CreateB2BSalesPage() {
   const [cart, setCart] = useState<CartRow[]>([]);
   const [idCounter, setIdCounter] = useState(1);
 
-  const [flatItems, setFlatItems] = useState<VariantOption[]>([]);
   const [holds, setHolds] = useState<HeldSale[]>([]);
   const [showHoldListModal, setShowHoldListModal] = useState(false);
 
-  const [currentItem, setCurrentItem] = useState({
-    variantId: 0, itemName: "", hsnCode: "", barcode: "", unit: "",
-    quantity: "", rate: 0, taxSlab: "", availableStock: 0,
-    basicAmount: "0.00", taxAmount: "0.00", netValue: "0.00",
-    cgst: "0.00", sgst: "0.00", igst: "0.00",
-  });
+  const [currentItem, setCurrentItem] = useState({ ...emptyCurrentItem });
   const [currentItemErrors, setCurrentItemErrors] = useState<Record<string, string>>({});
 
   useEffect(() => { setHolds(loadHolds()); }, []);
@@ -551,25 +614,14 @@ export default function CreateB2BSalesPage() {
   }, []);
 
   useEffect(() => {
-    Get("pos/b2b-sales/my-branch-items/")
-      .then((res: any) => {
-        let items: SourceItem[] = [];
-        if (res?.data?.results?.success) items = res.data.results.data || [];
-        else if (res?.data?.success) items = res.data.data || [];
-        else if (Array.isArray(res?.data)) items = res.data;
-        setFlatItems(items.flatMap((i) => i.variants));
-      })
-      .catch(() => toast.error("Failed to load items"));
-  }, []);
-
-  useEffect(() => {
     if (selectedBranch) {
       setBranchDetails(branches.find((b) => b.id === selectedBranch.value) || null);
     } else setBranchDetails(null);
   }, [selectedBranch, branches]);
 
+  // ── STEP 1: server se sirf intra-state / inter-state flag lo ──
   useEffect(() => {
-    if (!currentItem.variantId || !selectedBranch?.value || !currentItem.quantity) {
+    if (!currentItem.variantId || !selectedBranch?.value) {
       setCurrentItem((prev) => ({
         ...prev,
         basicAmount: "0.00", taxAmount: "0.00", netValue: "0.00",
@@ -577,28 +629,51 @@ export default function CreateB2BSalesPage() {
       }));
       return;
     }
-    const calcTax = async () => {
+    const fetchTaxType = async () => {
       try {
         const res: any = await Post("pos/b2b-sales/item-tax/", {
           from_variant_id: currentItem.variantId,
           to_branch_id: selectedBranch.value,
-          quantity: Number(currentItem.quantity) || 0,
+          quantity: 1,
         });
         const d = res?.data;
-        setCurrentItem((prev) => ({
-          ...prev,
-          rate: d?.rate || 0,
-          basicAmount: d?.basic_amount?.toFixed(2) || "0.00",
-          taxAmount: d?.tax_amount?.toFixed(2) || "0.00",
-          netValue: d?.net_amount?.toFixed(2) || "0.00",
-          cgst: d?.cgst?.toFixed(2) || "0.00",
-          sgst: d?.sgst?.toFixed(2) || "0.00",
-          igst: d?.igst?.toFixed(2) || "0.00",
-        }));
-      } catch (e) { console.error("Tax calc failed", e); }
+        const isInterState = !(Number(d?.cgst) > 0 || Number(d?.sgst) > 0);
+        setCurrentItem((prev) => ({ ...prev, isInterState }));
+      } catch (e) { console.error("Failed to determine CGST/SGST vs IGST for this branch", e); }
     };
-    calcTax();
-  }, [currentItem.variantId, currentItem.quantity, selectedBranch?.value]);
+    fetchTaxType();
+  }, [currentItem.variantId, selectedBranch?.value]);
+
+  // ── STEP 2: local money calculation (rate editable) ──
+  //   net = rate × qty ; tax = net × taxSlab% / 100 ; basic = net − tax
+  useEffect(() => {
+    if (!currentItem.variantId || !selectedBranch?.value) return;
+    const qty = Number(currentItem.quantity) || 0;
+    const rate = Number(currentItem.rate) || 0;
+    const taxPercent = parseFloat(currentItem.taxSlab) || 0;
+
+    const net = qty * rate;
+    const tax = (net * taxPercent) / 100;
+    const basic = net - tax;
+
+    let cgst = "0.00";
+    let sgst = "0.00";
+    let igst = "0.00";
+    if (currentItem.isInterState) {
+      igst = tax.toFixed(2);
+    } else {
+      cgst = (tax / 2).toFixed(2);
+      sgst = (tax / 2).toFixed(2);
+    }
+
+    setCurrentItem((prev) => ({
+      ...prev,
+      basicAmount: basic.toFixed(2),
+      taxAmount: tax.toFixed(2),
+      netValue: net.toFixed(2),
+      cgst, sgst, igst,
+    }));
+  }, [currentItem.quantity, currentItem.rate, currentItem.taxSlab, currentItem.isInterState, currentItem.variantId, selectedBranch?.value]);
 
   const branchOptions = useMemo(
     () => branches.map((b) => ({ value: b.id, label: `${b.branch_name}${b.city ? ` — ${b.city}` : ""}` })),
@@ -620,30 +695,26 @@ export default function CreateB2BSalesPage() {
 
   const applyItemToForm = (item: SourceItem, variant: VariantOption) => {
     setCurrentItem({
+      ...emptyCurrentItem,
       variantId: variant.variant_id,
       itemName: item.item_name,
-      hsnCode: item.hsnCode || "",
+      hsnCode: variant.hsnCode || item.hsnCode || "",
       barcode: variant.barcode || "",
       unit: item.unit || "pc",
       quantity: "1",
       rate: variant.branch_price,
       taxSlab: variant.taxSlab || item.taxSlab || "0",
       availableStock: variant.current_stock,
-      basicAmount: "0.00", taxAmount: "0.00", netValue: "0.00",
-      cgst: "0.00", sgst: "0.00", igst: "0.00",
     });
     setCurrentItemErrors({});
   };
 
-  const handleBarcodeVariant = (variant: VariantOption) => {
-    Get("pos/b2b-sales/my-branch-items/").then((res: any) => {
-      let items: SourceItem[] = [];
-      if (res?.data?.results?.success) items = res.data.results.data || [];
-      else if (res?.data?.success) items = res.data.data || [];
-      else if (Array.isArray(res?.data)) items = res.data;
-      const parent = items.find((i) => i.variants.some((v) => v.variant_id === variant.variant_id));
-      if (parent) applyItemToForm(parent, variant);
-    });
+  // Barcode se item mila → form me bharo aur cursor Qty me le jao
+  const handleBarcodeItemFound = (item: SourceItem, variant: VariantOption) => {
+    applyItemToForm(item, variant);
+    setTimeout(() => {
+      document.querySelector<HTMLInputElement>('[data-qty-wrap="true"] input')?.focus();
+    }, 150);
   };
 
   const handleAddItem = () => {
@@ -652,6 +723,7 @@ export default function CreateB2BSalesPage() {
     if (!currentItem.variantId) errors.variantId = "Please select an item";
     if (!currentItem.quantity || Number(currentItem.quantity) <= 0) errors.quantity = "Please enter valid quantity";
     if (Number(currentItem.quantity) > currentItem.availableStock) errors.quantity = `Max available: ${currentItem.availableStock}`;
+    if (!currentItem.rate || Number(currentItem.rate) <= 0) errors.rate = "Please enter valid rate";
     if (Object.keys(errors).length > 0) { setCurrentItemErrors(errors); return; }
     setCurrentItemErrors({});
 
@@ -665,7 +737,7 @@ export default function CreateB2BSalesPage() {
         barcode: currentItem.barcode,
         unit: currentItem.unit,
         quantity: Number(currentItem.quantity),
-        rate: currentItem.rate,
+        rate: Number(currentItem.rate),
         taxSlab: currentItem.taxSlab,
         basicAmount: Number(currentItem.basicAmount),
         taxAmount: Number(currentItem.taxAmount),
@@ -676,12 +748,7 @@ export default function CreateB2BSalesPage() {
       },
     ]);
     setIdCounter((p) => p + 1);
-    setCurrentItem({
-      variantId: 0, itemName: "", hsnCode: "", barcode: "", unit: "",
-      quantity: "", rate: 0, taxSlab: "", availableStock: 0,
-      basicAmount: "0.00", taxAmount: "0.00", netValue: "0.00",
-      cgst: "0.00", sgst: "0.00", igst: "0.00",
-    });
+    setCurrentItem({ ...emptyCurrentItem });
     setCurrentItemErrors({});
     toast.success("Item added.");
   };
@@ -710,12 +777,7 @@ export default function CreateB2BSalesPage() {
     setIdCounter(1);
     setNote("");
     setSelectedBranch(null);
-    setCurrentItem({
-      variantId: 0, itemName: "", hsnCode: "", barcode: "", unit: "",
-      quantity: "", rate: 0, taxSlab: "", availableStock: 0,
-      basicAmount: "0.00", taxAmount: "0.00", netValue: "0.00",
-      cgst: "0.00", sgst: "0.00", igst: "0.00",
-    });
+    setCurrentItem({ ...emptyCurrentItem });
     setCurrentItemErrors({});
     toast.success("Sale held. Find it in Hold List.");
     setShowHoldListModal(true);
@@ -770,7 +832,7 @@ export default function CreateB2BSalesPage() {
       const res: any = await Post("pos/b2b-sales/", payload);
       if (res?.data?.success) {
         toast.success(res.data.message || "B2B Sale created.");
-        navigate("/b2b-sales");
+        navigate("/b2bsales");
       } else {
         toast.error(res?.data?.message || "Error saving B2B sale.");
       }
@@ -792,7 +854,7 @@ export default function CreateB2BSalesPage() {
         <div className="px-(--margin-x) flex flex-wrap items-center justify-between gap-4 pt-4 pb-2">
           <div className="flex items-center gap-3">
             <Button variant="outlined" className="h-8 gap-2 rounded-md px-3 text-sm"
-              onClick={() => navigate("/b2b-sales")}>
+              onClick={() => navigate("/b2bsales")}>
               <ArrowLeftIcon className="size-4" /> Back
             </Button>
             <div>
@@ -856,7 +918,7 @@ export default function CreateB2BSalesPage() {
                 {currentItemErrors.variantId && <p className="text-xs text-error-600 mt-1">{currentItemErrors.variantId}</p>}
               </div>
               <ReadField label="HSN" value={currentItem.hsnCode} />
-              <div>
+              <div data-qty-wrap="true">
                 <label className="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-dark-200">Qty</label>
                 <Input type="number" value={currentItem.quantity}
                   onChange={(e) => {
@@ -867,7 +929,18 @@ export default function CreateB2BSalesPage() {
                   classNames={{ input: clsx("h-9", currentItemErrors.quantity && "border-error-500") }} />
                 {currentItemErrors.quantity && <p className="text-xs text-error-600 mt-1">{currentItemErrors.quantity}</p>}
               </div>
-              <ReadField label="Rate" value={`₹${currentItem.rate.toFixed(2)}`} />
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-dark-200">Rate</label>
+                <Input type="number" step="0.01" min="0" value={currentItem.rate}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCurrentItem((prev) => ({ ...prev, rate: val === "" ? 0 : Number(val) }));
+                    if (currentItemErrors.rate) setCurrentItemErrors((prev) => { const n = { ...prev }; delete n.rate; return n; });
+                  }}
+                  placeholder="0.00"
+                  classNames={{ input: clsx("h-9", currentItemErrors.rate && "border-error-500") }} />
+                {currentItemErrors.rate && <p className="text-xs text-error-600 mt-1">{currentItemErrors.rate}</p>}
+              </div>
               <ReadField label="Unit" value={currentItem.unit} />
               <ReadField label="Tax%" value={`${currentItem.taxSlab}%`} />
               <div>
@@ -893,9 +966,8 @@ export default function CreateB2BSalesPage() {
                 {cart.length > 0 && <Badge color="primary" className="text-xs font-bold">{cart.length}</Badge>}
               </div>
               <InlineBarcodeScanner
-                flatItems={flatItems}
                 toBranchId={selectedBranch?.value || 0}
-                onNeedParent={handleBarcodeVariant}
+                onItemFound={handleBarcodeItemFound}
               />
             </div>
             <div className="max-h-[320px] overflow-y-auto">

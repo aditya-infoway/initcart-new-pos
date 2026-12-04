@@ -1,11 +1,11 @@
-// src/app/pages/item-management/ItemFormPage.tsx
+// src/app/pages/item-management/item-form.tsx(theme)
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
 import {
   ArrowLeftIcon, CheckCircleIcon, CubeIcon,
   PlusIcon, TrashIcon, XMarkIcon, TagIcon, QrCodeIcon,
-  PencilSquareIcon,
+  PencilSquareIcon, CameraIcon,
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
@@ -17,6 +17,7 @@ import { Listbox } from "@/components/shared/form/StyledListbox";
 import { Get, Post, Put, Delete, toasterrormsg, toastsuccessmsg } from "@/ApiHelper";
 import { useAuthContext } from "@/app/contexts/auth/context";
 import { usePermission } from "@/hooks/usePermissions";
+import { isNativeApp, scanBarcodeWithCamera } from "@/utils/cameraBarcodeScanner";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 type EntryType = "company" | "manual";
@@ -32,7 +33,7 @@ interface VariantRow {
   size?: string; color?: string; srno?: string; warrantydate?: string;
   purchasePrice: number; salesPrice: number; mrp: number;
   branchPrice: number; barcode: string; opStock: number;
-  location?: string;                                    // ← ADDED
+  location?: string;
   basicAmount: number; taxAmount: number; netValue: number;
 }
 
@@ -45,7 +46,21 @@ const FIELD_CONFIG: Record<string, { key: string; label: string; type: string }[
   ],
 };
 
-const TAX_OPTS: Opt[] = ["5%", "12%", "18%", "28%", "Tax Free"].map(t => ({ id: t, label: t }));
+const TAX_OPTS: Opt[] = [
+  { id: "5", label: "5%" },
+  { id: "12", label: "12%" },
+  { id: "18", label: "18%" },
+  { id: "28", label: "28%" },
+  { id: "0", label: "Tax Free" },
+];
+// purane "5%" / "Tax Free" stored values ko bhi match karne ke liye
+const normTaxSlab = (v: any): string => {
+  const s = String(v ?? "").trim();
+  if (!s) return "";
+  if (/free/i.test(s)) return "0";
+  const n = parseFloat(s.replace("%", ""));
+  return isNaN(n) ? "" : String(n);
+};
 
 const ITEM_NAME_MAX = 50;
 
@@ -81,9 +96,10 @@ function FieldLabel({ children, required }: { children: React.ReactNode; require
 }
 
 // ── ThemedInput ─────────────────────────────────────────────────────────────
-function ThemedInput({ value, onChange, placeholder, type = "text", disabled, className, onBlur, maxLength, min }: {
+function ThemedInput({ value, onChange, placeholder, type = "text", disabled, className, onBlur, onKeyDown, maxLength, min }: {
   value: string; onChange: (v: string) => void; placeholder?: string;
   type?: string; disabled?: boolean; className?: string; onBlur?: () => void;
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
   maxLength?: number; min?: number | string;
 }) {
   return (
@@ -92,6 +108,7 @@ function ThemedInput({ value, onChange, placeholder, type = "text", disabled, cl
       value={value}
       onChange={e => onChange(e.target.value)}
       onBlur={onBlur}
+      onKeyDown={onKeyDown}
       placeholder={placeholder}
       disabled={disabled}
       maxLength={maxLength}
@@ -228,7 +245,7 @@ export default function ItemFormPage() {
   const EMPTY = {
     size: "", color: "", srno: "", warrantydate: "",
     purchasePrice: "", salesPrice: "", mrp: "", branchPrice: "", barcode: "", opStock: "",
-    location: "",                                          // ← ADDED
+    location: "",
   };
   const [cur, setCur] = useState<any>({ ...EMPTY });
   const [barcodeError, setBarcodeError] = useState("");
@@ -264,7 +281,7 @@ export default function ItemFormPage() {
       setGroups((g?.groups ?? (Array.isArray(g) ? g : [])).map((x: any) => ({ id: String(x.id), label: x.name })));
       const u = uR?.data ?? uR;
       setUnits((u?.units ?? (Array.isArray(u) ? u : [])).map((x: any) => ({
-        id: String(x.id), label: `${x.name}${x.symbol ? ` (${x.symbol})` : ""}`,
+        id: String(x.id), label: `${x.name}${x.symbol ? ` (${x.symbol})` : ""}${x.supports_fractional ? " Fractional" : ""}`,
         supports_fractional: x.supports_fractional ?? false, symbol: x.symbol ?? "",
       })));
     }).catch(() => { }).finally(() => setGroupsUnitsLoaded(true));
@@ -320,7 +337,8 @@ export default function ItemFormPage() {
         setEntryType(item.entry_type ?? "company");
         if (item.group) setSelGroup({ id: String(item.group.id), label: item.group.name });
         if (item.unit) setSelUnit({ id: String(item.unit.id), label: item.unit.name, supports_fractional: item.unit.supports_fractional ?? false, symbol: item.unit.symbol ?? "" });
-        if (item.taxSlab) setSelTax(TAX_OPTS.find(t => t.id === item.taxSlab) ?? null);
+        const ts = normTaxSlab(item.taxSlab);
+        if (ts) setSelTax(TAX_OPTS.find(t => t.id === ts) ?? null);
         if (item.category) setSelCat({ id: String(item.category.id), label: item.category.name });
         if (item.brand) setSelBrand({ id: String(item.brand.id), label: item.brand.brand_name ?? item.brand.name });
         if (item.subCategory) setSelSubCat({ id: String(item.subCategory.id), label: item.subCategory.name });
@@ -335,7 +353,7 @@ export default function ItemFormPage() {
           purchasePrice: v.purchasePrice ?? 0, salesPrice: v.salesPrice ?? 0,
           mrp: v.mrp ?? 0, branchPrice: v.branchPrice ?? 0, barcode: v.barcode ?? "",
           opStock: v.opStock ?? 0,
-          location: v.location ?? "",                       // ← ADDED
+          location: v.location ?? "",
           basicAmount: v.basicAmount ?? 0, taxAmount: v.taxAmount ?? 0, netValue: v.netValue ?? 0,
         }));
         setAddedItems(vars); setUid(vars.length + 1);
@@ -346,7 +364,7 @@ export default function ItemFormPage() {
 
   // ── barcode check ──────────────────────────────────────────────────────
   const checkBarcode = async (barcode: string): Promise<boolean> => {
-    if (!isSuperAdmin || !barcode || barcode.length < 3) { setBarcodeError(""); return true; }
+    if (!barcode || barcode.length < 3) { setBarcodeError(""); return true; }
     setCheckingBarcode(true);
     try {
       const editingRow = editingUid !== null ? addedItems.find(v => v.uid === editingUid) : null;
@@ -382,6 +400,16 @@ export default function ItemFormPage() {
     if (barcodeDebounceRef.current) clearTimeout(barcodeDebounceRef.current);
   }, []);
 
+  const handleCameraScan = async () => {
+    try {
+      const v = await scanBarcodeWithCamera();
+      if (!v) return;
+      handleBarcodeChange(v);
+    } catch (e: any) {
+      if (!/cancel/i.test(String(e?.message || e))) toasterrormsg(e?.message || "Camera scan failed.");
+    }
+  };
+
   // ── add / update variant ──────────────────────────────────────────────
   const handleAddVariant = async () => {
     const pp = Number(cur.purchasePrice), sp = Number(cur.salesPrice), mrp = Number(cur.mrp);
@@ -395,7 +423,7 @@ export default function ItemFormPage() {
     if (sp > mrp) {
       toasterrormsg("Sales Price cannot be greater than MRP."); return;
     }
-    if (cur.barcode && !(await checkBarcode(cur.barcode))) {
+    if ((isSuperAdmin || isEmployee) && cur.barcode && !(await checkBarcode(cur.barcode))) {
       toasterrormsg(`Barcode "${cur.barcode}" already exists in this branch. Please use a different barcode.`);
       return;
     }
@@ -407,7 +435,7 @@ export default function ItemFormPage() {
       purchasePrice: pp, salesPrice: sp,
       mrp, branchPrice: Number(cur.branchPrice) || pp,
       barcode: cur.barcode ?? "", opStock: Number(cur.opStock) || 0,
-      location: cur.location ?? "",                        // ← ADDED
+      location: cur.location ?? "",
       basicAmount: basic, taxAmount: taxAmt, netValue: basic + taxAmt,
     };
 
@@ -430,7 +458,7 @@ export default function ItemFormPage() {
       purchasePrice: String(v.purchasePrice ?? ""), salesPrice: String(v.salesPrice ?? ""),
       mrp: String(v.mrp ?? ""), branchPrice: String(v.branchPrice ?? ""),
       barcode: v.barcode ?? "", opStock: String(v.opStock ?? ""),
-      location: v.location ?? "",                          // ← ADDED
+      location: v.location ?? "",
     });
     setEditingUid(v.uid);
     setBarcodeError("");
@@ -468,8 +496,10 @@ export default function ItemFormPage() {
     setErrors({});
     setSaving(true);
     try {
+      // normal branch naya item banate time kabhi "company" nahi jayega
+      const finalEntryType: EntryType = !isEdit && !canCreateCompanyItems ? "manual" : entryType;
       const payload = {
-        itemName: itemName.trim(), entry_type: entryType,
+        itemName: itemName.trim(), entry_type: finalEntryType,
         hsnCode: hsnCode || "", taxSlab: selTax?.id || "",
         group_id: selGroup?.id ? Number(selGroup.id) : null,
         unit_id: selUnit?.id ? Number(selUnit.id) : null,
@@ -482,7 +512,7 @@ export default function ItemFormPage() {
           const vp: any = {
             purchasePrice: v.purchasePrice, salesPrice: v.salesPrice, mrp: v.mrp,
             branchPrice: v.branchPrice, barcode: v.barcode, opStock: v.opStock,
-            location: v.location ?? "",                    // ← ADDED
+            location: v.location ?? "",
             basicAmount: v.basicAmount, discountAmount: 0,
             taxAmount: v.taxAmount, netValue: v.netValue,
           };
@@ -693,11 +723,24 @@ export default function ItemFormPage() {
                   <ThemedInput value={cur.barcode}
                     onChange={handleBarcodeChange}
                     onBlur={() => { if (cur.barcode?.length >= 3) checkBarcode(cur.barcode); }}
+                    onKeyDown={e => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        document.querySelector<HTMLInputElement>('[data-location-wrap="true"] input')?.focus();
+                      }
+                    }}
                     placeholder={barcodeRequired ? "Barcode required" : "Optional"}
                     className={clsx(
                       barcodeError && "border-error-500",
                       barcodeMissing && "border-amber-300 bg-amber-50",
                     )} />
+                  {isNativeApp() && (
+                    <Button type="button" color="primary" isIcon className="size-9 shrink-0 rounded-lg"
+                      title="Scan with camera" onClick={handleCameraScan}>
+                      <CameraIcon className="size-4" />
+                    </Button>
+                  )}
                 </div>
                 {barcodeError && <p className="mt-1 text-xs text-error-600">{barcodeError}</p>}
                 {!isSuperAdmin && entryType === "company" && !cur.barcode && !barcodeError && (
@@ -706,7 +749,7 @@ export default function ItemFormPage() {
               </div>
 
               {/* ✅ Location — ADDED */}
-              <div>
+              <div data-location-wrap="true">
                 <FieldLabel>Location</FieldLabel>
                 <ThemedInput
                   value={cur.location ?? ""}
@@ -777,7 +820,7 @@ export default function ItemFormPage() {
                   <tr>
                     {["#", ...branchFields.map(f => f.label),
                       ...((isSuperAdmin || isEmployee) ? ["Branch ₹"] : []),
-                      "Purchase ₹", "Sales ₹", "MRP", "Barcode", "Location", "Op.Stock", "Net Value", ""].map(h => (   // ← "Location" ADDED
+                      "Purchase ₹", "Sales ₹", "MRP", "Barcode", "Location", "Op.Stock", "Net Value", ""].map(h => (
                         <th key={h} className="whitespace-nowrap px-4 py-2.5 text-left text-xs font-semibold uppercase text-white">{h}</th>
                       ))}
                   </tr>
@@ -799,7 +842,7 @@ export default function ItemFormPage() {
                       <td className="px-4 py-2.5 tabular-nums text-gray-600 dark:text-dark-200">₹{v.salesPrice}</td>
                       <td className="px-4 py-2.5 tabular-nums text-gray-600 dark:text-dark-200">₹{v.mrp}</td>
                       <td className="px-4 py-2.5  text-xs text-gray-500 dark:text-dark-300">{v.barcode || "—"}</td>
-                      <td className="px-4 py-2.5 text-gray-700 dark:text-dark-200">{v.location || "—"}</td>       {/* ← ADDED */}
+                      <td className="px-4 py-2.5 text-gray-700 dark:text-dark-200">{v.location || "—"}</td>
                       <td className="px-4 py-2.5 tabular-nums text-gray-700 dark:text-dark-200">{v.opStock}</td>
                       <td className="px-4 py-2.5 font-bold tabular-nums text-primary-600 dark:text-primary-400">₹{v.netValue.toFixed(2)}</td>
                       <td className="px-4 py-2.5">
@@ -820,7 +863,7 @@ export default function ItemFormPage() {
                 {addedItems.length > 0 && (
                   <tfoot className="sticky bottom-0 bg-gray-50 dark:bg-dark-800">
                     <tr className="border-t-2 border-gray-200 dark:border-dark-500">
-                      <td colSpan={branchFields.length + ((isSuperAdmin || isEmployee) ? 6 : 5) + 1}   /* ← bumped +1 for Location */
+                      <td colSpan={branchFields.length + ((isSuperAdmin || isEmployee) ? 6 : 5) + 1}
                         className="px-4 py-2.5 text-xs font-bold uppercase tracking-wide text-gray-500">
                         Total — Qty: {totals.qty} · Tax: ₹{totals.tax.toFixed(2)}
                       </td>

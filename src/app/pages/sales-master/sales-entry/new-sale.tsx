@@ -5,6 +5,7 @@ import {
 import {
   ArrowDownOnSquareIcon,
   ArrowLeftIcon,
+  CameraIcon,
   CheckCircleIcon,
   ClipboardDocumentListIcon,
   CurrencyRupeeIcon,
@@ -37,7 +38,10 @@ import {
   Td,
   Textarea,
 } from "@/components/ui";
-import { Get, Post, toastsuccessmsg, toasterrormsg } from "@/ApiHelper";
+import { Get, Post, safeGet, toastsuccessmsg, toasterrormsg } from "@/ApiHelper";
+import { useBranchLocationCheck } from "@/hooks/useBranchLocationCheck";
+import { useTaxAccounts } from "@/hooks/useTaxAccounts";
+import { isNativeApp, scanBarcodeWithCamera } from "@/utils/cameraBarcodeScanner";
 
 import {
   CartLine,
@@ -49,6 +53,8 @@ import {
   mapApiCustomer,
   mapApiSaleItem,
   mapTaxResponse,
+  toIsoDate,
+  MODAL_PAGE_SIZE,
 } from "./data";
 import { ItemSelectorModal } from "./ItemSelectorModal";
 import { CustomerModal } from "./CustomerModal";
@@ -90,9 +96,14 @@ function SectionHeader({
 export default function NewSalePage() {
   const navigate = useNavigate();
   const barcodeRef = useRef<HTMLInputElement>(null);
+  const qtyRef = useRef<HTMLInputElement>(null);
+  const savingRef = useRef(false); // blocks duplicate saves on double click
+
+  const taxAccounts: any = useTaxAccounts();
+  const { checkLocation } = useBranchLocationCheck();
 
   // bill
-  const [date, setDate] = useState(new Date().toISOString().split("T")[0]);
+  const [date, setDate] = useState(toIsoDate(new Date()));
   const [billNo, setBillNo] = useState("");
   const [narration, setNarration] = useState("");
   const [terms, setTerms] = useState<PaymentTerm>({ id: "Cash", label: "Cash" });
@@ -113,9 +124,14 @@ export default function NewSalePage() {
 
   // ── inline item entry ───────────────────────────────────────────────
   const [selectedItem, setSelectedItem] = useState<SaleItem | null>(null);
-  const [qty, setQty] = useState(1);
-  const [price, setPrice] = useState(0);
-  const [discPercent, setDiscPercent] = useState(0);
+  // kept as strings so the fields can be cleared / typed freely
+  const [qtyInput, setQty] = useState("");
+  const [priceInput, setPrice] = useState("");
+  const [discInput, setDiscPercent] = useState("");
+  const qty = Number(qtyInput) || 0;
+  const price = Number(priceInput) || 0;
+  const discPercent = Number(discInput) || 0;
+  const [itemErrors, setItemErrors] = useState<Record<string, string>>({});
   const [currentNetValue, setCurrentNetValue] = useState("0.00");
   const [barcodeInput, setBarcodeInput] = useState("");
   const [barcodeScanning, setBarcodeScanning] = useState(false);
@@ -125,9 +141,12 @@ export default function NewSalePage() {
   const [cartIdCounter, setCartIdCounter] = useState(1);
 
   // ── charges ──────────────────────────────────────────────────────────
-  const [freight, setFreight] = useState(0);
-  const [otherExpense, setOtherExpense] = useState(0);
-  const [roundAmt, setRoundAmt] = useState(0);
+  const [freightInput, setFreight] = useState("");
+  const [otherInput, setOtherExpense] = useState("");
+  const [roundInput, setRoundAmt] = useState("");
+  const freight = Number(freightInput) || 0;
+  const otherExpense = Number(otherInput) || 0;
+  const roundAmt = Number(roundInput) || 0;
 
   // ── ui ───────────────────────────────────────────────────────────────
   const [itemModal, setItemModal] = useState(false);
@@ -138,16 +157,20 @@ export default function NewSalePage() {
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [allItems, setAllItems] = useState<SaleItem[]>([]);
+  const [branchType, setBranchType] = useState<string | null>(null);
 
   // ── initial load ─────────────────────────────────────────────────────
   useEffect(() => {
     Get("pos/voucher/generate/?type=SI")
       .then((res: any) => setBillNo((res?.data ?? res)?.voucher_no ?? ""))
-      .catch(() => { });
+      .catch(() => toasterrormsg("Failed to fetch voucher number."));
+    safeGet<{ branch_type?: string }>("pos/user-branch/")
+      .then((data) => setBranchType(data?.branch_type ?? null))
+      .catch(console.error);
     Get("pos/default-customer/")
       .then((res: any) => {
         const d = (res?.data ?? res)?.customer ?? (res?.data ?? res);
-        if (d) setCustomer(mapApiCustomer(d));
+        if (d?.id) setCustomer(mapApiCustomer(d));
       })
       .catch(() => { });
     Get("pos/customers/")
@@ -161,7 +184,7 @@ export default function NewSalePage() {
         setCustomers(rows.map(mapApiCustomer));
       })
       .catch(() => { });
-    Get("pos/sale-search-item/")
+    Get("pos/sale-search-item/", { limit: MODAL_PAGE_SIZE })
       .then((res: any) => {
         const body = res?.data ?? res;
         const rows: any[] = Array.isArray(body?.results)
@@ -170,8 +193,12 @@ export default function NewSalePage() {
             ? body
             : [];
         setAllItems(rows.map(mapApiSaleItem));
+        if (rows.length === 0) {
+          toasterrormsg("No items with stock available. Please purchase items first.");
+        }
       })
-      .catch(() => { });
+      .catch(() => toasterrormsg("Failed to load items."));
+    if (!isNativeApp()) setTimeout(() => barcodeRef.current?.focus(), 300);
   }, []);
 
   // ── accounts on terms change ────────────────────────────────────────
@@ -181,25 +208,39 @@ export default function NewSalePage() {
       setSelectedAccount(null);
       return;
     }
+    let cancelled = false;
+    setAccounts([]);
+    setSelectedAccount(null);
     setAccountLoading(true);
     Get(`pos/account-terms-type/?terms=${terms.id}`)
       .then((res: any) => {
+        if (cancelled) return;
         const body = res?.data ?? res;
         const rows: any[] = Array.isArray(body) ? body : Array.isArray(body?.results) ? body.results : [];
         setAccounts(rows.map((r: any) => ({ id: String(r.id), label: r.account_name ?? r.name ?? "" })));
-        setSelectedAccount(null);
       })
-      .catch(() => toasterrormsg("Failed to load accounts."))
-      .finally(() => setAccountLoading(false));
+      .catch(() => { if (!cancelled) toasterrormsg("Failed to load accounts."); })
+      .finally(() => { if (!cancelled) setAccountLoading(false); });
+    return () => { cancelled = true; };
   }, [terms]);
 
   // ── item handlers ────────────────────────────────────────────────────
+  const resetItemEntry = () => {
+    setSelectedItem(null);
+    setQty("");
+    setPrice("");
+    setDiscPercent("");
+    setItemErrors({});
+    setCurrentNetValue("0.00");
+  };
+
   const handleSelectItem = (item: SaleItem) => {
     setSelectedItem(item);
-    setPrice(item.salesPrice);
-    setQty(1);
-    setDiscPercent(0);
-    setTimeout(() => barcodeRef.current?.focus(), 100);
+    setPrice(String(item.salesPrice));
+    setQty("1");
+    setDiscPercent("");
+    setItemErrors({});
+    setTimeout(() => qtyRef.current?.focus(), 200);
   };
 
   const fetchItemTax = async (
@@ -248,48 +289,52 @@ export default function NewSalePage() {
       return;
     }
     setBarcodeScanning(true);
+    let found = false;
     try {
-      const localMatch = allItems.find(
+      let match = allItems.find(
         (i) => i.barcode && i.barcode.toLowerCase() === trimmed.toLowerCase(),
       );
-      if (localMatch) {
-        if (localMatch.stock <= 0) {
-          toasterrormsg(`Item "${localMatch.itemName}" is out of stock.`);
-          return;
-        }
-        handleSelectItem(localMatch);
-        toastsuccessmsg(`Item selected: ${localMatch.itemName}`);
-        return;
+      if (!match) {
+        const res: any = await Get("pos/sale-search-item/", { barcode: trimmed });
+        const body = res?.data ?? res;
+        const rows: any[] = Array.isArray(body?.results)
+          ? body.results
+          : Array.isArray(body)
+            ? body
+            : [];
+        if (rows[0]) match = mapApiSaleItem(rows[0]);
       }
-      const res: any = await Get("pos/sale-search-item/", { query: trimmed });
-      const body = res?.data ?? res;
-      const rows: any[] = Array.isArray(body?.results)
-        ? body.results
-        : Array.isArray(body)
-          ? body
-          : [];
-      const apiMatch = rows
-        .map(mapApiSaleItem)
-        .find(
-          (i: SaleItem) =>
-            i.barcode && i.barcode.toLowerCase() === trimmed.toLowerCase(),
-        );
-      if (!apiMatch) {
+      if (!match) {
         toasterrormsg(`No item found with barcode "${trimmed}".`);
         return;
       }
-      if (apiMatch.stock <= 0) {
-        toasterrormsg(`Item "${apiMatch.itemName}" is out of stock.`);
+      if (match.stock <= 0) {
+        toasterrormsg(`Item "${match.itemName}" is out of stock.`);
         return;
       }
-      handleSelectItem(apiMatch);
-      toastsuccessmsg(`Item selected: ${apiMatch.itemName}`);
+      found = true;
+      handleSelectItem(match);
+      toastsuccessmsg(`Item selected: ${match.itemName}`);
     } catch {
       toasterrormsg("Barcode search failed. Please try again.");
     } finally {
       setBarcodeInput("");
       setBarcodeScanning(false);
-      barcodeRef.current?.focus();
+      // found → focus goes to Qty, otherwise back to the barcode field
+      if (!found && !isNativeApp()) {
+        setTimeout(() => barcodeRef.current?.focus(), 100);
+      }
+    }
+  };
+
+  const handleCameraScan = async () => {
+    try {
+      const value = await scanBarcodeWithCamera();
+      if (value) await handleBarcodeSearch(value);
+    } catch (e: any) {
+      if (!/cancel/i.test(String(e?.message || e))) {
+        toasterrormsg(e?.message || "Camera scan failed.");
+      }
     }
   };
 
@@ -298,16 +343,15 @@ export default function NewSalePage() {
       toasterrormsg("Select customer first.");
       return;
     }
-    if (!selectedItem) {
-      toasterrormsg("Please select an item first.");
-      return;
-    }
-    if (qty <= 0) {
-      toasterrormsg("Qty must be at least 1.");
-      return;
-    }
-    if (price <= 0) {
-      toasterrormsg("Enter a valid price.");
+    const errors: Record<string, string> = {};
+    if (!selectedItem) errors.item = "Select item";
+    if (qty <= 0) errors.qty = "Enter valid quantity";
+    if (price <= 0) errors.price = "Enter valid price";
+    if (selectedItem && !selectedItem.unit) errors.unit = "Unit required";
+    setItemErrors(errors);
+    if (!selectedItem || Object.keys(errors).length > 0) {
+      if (errors.item) toasterrormsg("Please select an item first.");
+      if (errors.unit) toasterrormsg("Unit is missing for this item.");
       return;
     }
     try {
@@ -328,11 +372,7 @@ export default function NewSalePage() {
       );
       setCart((prev) => [...prev, line]);
       setCartIdCounter((p) => p + 1);
-      setSelectedItem(null);
-      setQty(1);
-      setPrice(0);
-      setDiscPercent(0);
-      setCurrentNetValue("0.00");
+      resetItemEntry();
       toastsuccessmsg("Item added!");
     } catch {
       toasterrormsg("Failed to calculate item values. Please try again.");
@@ -388,17 +428,26 @@ export default function NewSalePage() {
   const handleClearAll = () => {
     setCart([]);
     setCartIdCounter(1);
-    setSelectedItem(null);
-    setQty(1);
-    setPrice(0);
-    setDiscPercent(0);
+    resetItemEntry();
   };
 
   const summary = calcSummary(cart, freight, otherExpense, roundAmt);
 
   // ── save ─────────────────────────────────────────────────────────────
   const handleSave = async () => {
-    if (saving) return;
+    if (savingRef.current) return;
+    if (!date) {
+      toasterrormsg("Date is required.");
+      return;
+    }
+    if (!billNo || billNo.length > 20) {
+      toasterrormsg(billNo ? "Bill No. max 20 characters." : "Bill No. is not generated yet.");
+      return;
+    }
+    if (narration.length > 200) {
+      toasterrormsg("Narration max 200 characters.");
+      return;
+    }
     if (cart.length === 0) {
       toasterrormsg("Add at least one item.");
       return;
@@ -417,8 +466,12 @@ export default function NewSalePage() {
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     try {
+      const locationOk = await checkLocation();
+      if (!locationOk) return;
+
       const payload: any = {
         date,
         customer: Number(customer.id),
@@ -463,6 +516,10 @@ export default function NewSalePage() {
       toastsuccessmsg("Sale saved successfully.");
       setSavedSaleId(Number(body?.id ?? 0));
       handleClearAll();
+      setFreight("");
+      setOtherExpense("");
+      setRoundAmt("");
+      setNarration("");
       setShowConfirmModal(true);
     } catch (e: any) {
       toasterrormsg(
@@ -472,6 +529,7 @@ export default function NewSalePage() {
         "Failed to save sale.",
       );
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -520,7 +578,7 @@ export default function NewSalePage() {
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
             <div>
               <FieldLabel>Date</FieldLabel>
-              <DatePicker value={date} onChange={(v: any) => setDate(v)} placeholder="Select date" />
+              <DatePicker value={date} onChange={(v: any) => setDate(toIsoDate(v))} placeholder="Select date" />
             </div>
             <div>
               <FieldLabel>Bill No.</FieldLabel>
@@ -597,7 +655,7 @@ export default function NewSalePage() {
             {terms.id === "Credit" && (
               <div>
                 <FieldLabel required>Due Date</FieldLabel>
-                <DatePicker value={dueDate} onChange={(v: any) => setDueDate(v)} placeholder="Select" />
+                <DatePicker value={dueDate} onChange={(v: any) => setDueDate(toIsoDate(v))} placeholder="Select" />
               </div>
             )}
             <div>
@@ -607,7 +665,9 @@ export default function NewSalePage() {
                 onChange={(e: any) => setNarration(e.target.value)}
                 placeholder="Optional notes..."
                 rows={2}
+                maxLength={200}
               />
+              <p className="mt-1 text-right text-xs text-gray-400">{narration.length}/200</p>
             </div>
           </div>
         </Card>
@@ -620,11 +680,10 @@ export default function NewSalePage() {
               Item Entry
             </span>
             <div className="ml-auto flex items-center gap-3">
-              <div className="max-w-[300px] min-w-[200px]">
+              <div className="max-w-[340px] min-w-[220px]">
                 <div className="flex items-center gap-1.5">
-                  <div className="flex-1 relative">
-                    <QrCodeIcon className="absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-primary-400" />
-                    <input
+                  <div className="flex-1">
+                    <Input
                       ref={barcodeRef}
                       value={barcodeInput}
                       onChange={(e) => setBarcodeInput(e.target.value)}
@@ -634,15 +693,17 @@ export default function NewSalePage() {
                           handleBarcodeSearch(barcodeInput);
                         }
                       }}
+                      prefix={<QrCodeIcon className="size-3.5" />}
+                      classNames={{ input: "h-8 text-xs font-mono" }}
                       placeholder="Scan barcode here"
+                      autoComplete="off"
                       disabled={barcodeScanning}
-                      className="h-7 w-full rounded-lg border border-primary/30 bg-white pl-8 pr-2.5 text-xs focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/30 disabled:cursor-not-allowed disabled:bg-gray-100 dark:bg-dark-800 dark:text-dark-100 dark:disabled:bg-dark-600"
                     />
                   </div>
                   <Button
                     type="button"
                     color="primary"
-                    className="h-7 gap-0.5 rounded px-2 text-xs shrink-0"
+                    className="h-8 gap-0.5 rounded px-2 text-xs shrink-0"
                     onClick={() => handleBarcodeSearch(barcodeInput)}
                     disabled={barcodeScanning || !barcodeInput.trim()}
                   >
@@ -652,6 +713,18 @@ export default function NewSalePage() {
                       <QrCodeIcon className="size-3" />
                     )}
                   </Button>
+                  {isNativeApp() && (
+                    <Button
+                      type="button"
+                      color="success"
+                      className="h-8 shrink-0 rounded px-2"
+                      onClick={handleCameraScan}
+                      disabled={barcodeScanning}
+                      title="Scan with camera"
+                    >
+                      <CameraIcon className="size-4" />
+                    </Button>
+                  )}
                 </div>
               </div>
               <Button
@@ -669,130 +742,69 @@ export default function NewSalePage() {
           <div className="mt-4 space-y-4">
             {selectedItem && (
               <div className="relative grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                <div>
-                  <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                    Item
-                  </label>
-                  <input
-                    value={selectedItem.itemName}
-                    disabled
-                    className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                    Barcode
-                  </label>
-                  <input
-                    value={selectedItem.barcode || "—"}
-                    disabled
-                    className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm font-mono text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                    HSN
-                  </label>
-                  <input
-                    value={selectedItem.hsn || "—"}
-                    disabled
-                    className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                    Unit
-                  </label>
-                  <input
-                    value={selectedItem.unit || "—"}
-                    disabled
-                    className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                    Tax
-                  </label>
-                  <input
-                    value={`${selectedItem.taxPercent || 0}%`}
-                    disabled
-                    className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                    Stock
-                  </label>
-                  <input
-                    value={selectedItem.stock}
-                    disabled
-                    className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100"
-                  />
-                </div>
+                {[
+                  { label: "Item", value: selectedItem.itemName },
+                  { label: "Barcode", value: selectedItem.barcode || "—" },
+                  { label: "HSN", value: selectedItem.hsn || "—" },
+                  { label: "Unit", value: selectedItem.unit || "—" },
+                  { label: "Tax", value: `${selectedItem.taxPercent || 0}%` },
+                  { label: "Stock", value: String(selectedItem.stock) },
+                ].map((f) => (
+                  <Input key={f.label} label={f.label} value={f.value} readOnly disabled />
+                ))}
                 <Button
                   type="button"
                   isIcon
                   variant="flat"
                   className="absolute -top-1 -right-1 size-6 rounded-full text-gray-400 hover:text-error-600"
-                  onClick={() => {
-                    setSelectedItem(null);
-                    setQty(1);
-                    setPrice(0);
-                    setDiscPercent(0);
-                  }}
+                  onClick={resetItemEntry}
                 >
                   <XMarkIcon className="size-4" />
                 </Button>
               </div>
             )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 items-end">
-              <div>
-                <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                  Price ₹
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  value={price}
-                  onChange={(e) => setPrice(Number(e.target.value))}
-                  disabled={!selectedItem}
-                  placeholder="0.00"
-                  className="h-9 w-full rounded-lg border border-gray-300 bg-white px-3 text-sm transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:cursor-not-allowed disabled:bg-gray-100 dark:border-dark-500 dark:bg-dark-800 dark:text-dark-100 dark:disabled:bg-dark-600"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                  Qty <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="number"
-                  step="1"
-                  min="1"
-                  value={qty}
-                  onChange={(e) => setQty(Number(e.target.value))}
-                  disabled={!selectedItem}
-                  placeholder="0"
-                  className="h-9 w-full rounded-lg border border-gray-300 bg-white px-3 text-sm transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:cursor-not-allowed disabled:bg-gray-100 dark:border-dark-500 dark:bg-dark-800 dark:text-dark-100 dark:disabled:bg-dark-600"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">
-                  Disc %
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  max="100"
-                  value={discPercent}
-                  onChange={(e) => setDiscPercent(Number(e.target.value))}
-                  disabled={!selectedItem}
-                  placeholder="0"
-                  className="h-9 w-full rounded-lg border border-gray-300 bg-white px-3 text-sm transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:cursor-not-allowed disabled:bg-gray-100 dark:border-dark-500 dark:bg-dark-800 dark:text-dark-100 dark:disabled:bg-dark-600"
-                />
-              </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 items-start">
+              <Input
+                label="Price ₹"
+                type="number"
+                step="0.01"
+                min="0"
+                value={priceInput}
+                onChange={(e) => {
+                  setPrice(e.target.value);
+                  setItemErrors(({ price: _, ...rest }) => rest);
+                }}
+                disabled={!selectedItem}
+                placeholder="0.00"
+                error={itemErrors.price}
+              />
+              <Input
+                ref={qtyRef}
+                label={<>Qty <span className="text-red-500">*</span></>}
+                type="number"
+                step="any"
+                min="0"
+                value={qtyInput}
+                onChange={(e) => {
+                  setQty(e.target.value);
+                  setItemErrors(({ qty: _, ...rest }) => rest);
+                }}
+                disabled={!selectedItem}
+                placeholder="0"
+                error={itemErrors.qty}
+              />
+              <Input
+                label="Disc %"
+                type="number"
+                step="0.01"
+                min="0"
+                max="100"
+                value={discInput}
+                onChange={(e) => setDiscPercent(e.target.value)}
+                disabled={!selectedItem}
+                placeholder="0"
+              />
               <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-1.5 dark:border-dark-500 dark:bg-dark-800">
                 <p className="text-xs text-gray-400 dark:text-dark-400">Net Value</p>
                 <p className="text-sm font-bold text-primary-600 dark:text-primary-400">
@@ -802,7 +814,7 @@ export default function NewSalePage() {
               <Button
                 type="button"
                 color="primary"
-                className="h-9 w-9 gap-0 rounded-lg px-0 text-sm"
+                className="mt-6 h-9 w-9 gap-0 rounded-lg px-0 text-sm"
                 onClick={handleAdd}
                 disabled={!selectedItem}
               >
@@ -874,21 +886,25 @@ export default function NewSalePage() {
                       <Td className="px-3 py-3 text-xs text-gray-500">{l.hsn}</Td>
                       <Td className="px-3 py-3">
                         <div className="flex items-center gap-1">
-                          <button
+                          <Button
+                            isIcon
+                            variant="outlined"
+                            className="size-6 rounded-full"
                             onClick={() => updateCartQty(l, l.qty - 1)}
-                            className="grid size-6 place-items-center rounded-full border border-gray-300 text-gray-500 hover:border-primary hover:text-primary dark:border-dark-500"
                           >
                             <MinusIcon className="size-3" />
-                          </button>
+                          </Button>
                           <span className="w-8 text-center text-sm font-bold text-gray-800 dark:text-dark-100">
                             {l.qty}
                           </span>
-                          <button
+                          <Button
+                            isIcon
+                            variant="outlined"
+                            className="size-6 rounded-full"
                             onClick={() => updateCartQty(l, l.qty + 1)}
-                            className="grid size-6 place-items-center rounded-full border border-gray-300 text-gray-500 hover:border-primary hover:text-primary dark:border-dark-500"
                           >
                             <PlusIcon className="size-3" />
-                          </button>
+                          </Button>
                         </div>
                       </Td>
                       <Td className="px-3 py-3 font-semibold text-gray-800 dark:text-dark-100">
@@ -914,12 +930,15 @@ export default function NewSalePage() {
                         ₹{l.net.toFixed(2)}
                       </Td>
                       <Td className="px-3 py-3">
-                        <button
+                        <Button
+                          isIcon
+                          variant="flat"
+                          color="error"
+                          className="size-7 rounded-full"
                           onClick={() => removeCartLine(l.id)}
-                          className="grid size-7 place-items-center rounded-full text-error transition-colors hover:bg-error/10"
                         >
                           <TrashIcon className="size-4" />
-                        </button>
+                        </Button>
                       </Td>
                     </Tr>
                   ))}
@@ -965,8 +984,9 @@ export default function NewSalePage() {
                 <FieldLabel>Freight Charge</FieldLabel>
                 <Input
                   type="number"
-                  value={freight}
-                  onChange={(e) => setFreight(Number(e.target.value))}
+                  value={freightInput}
+                  placeholder="0"
+                  onChange={(e) => setFreight(e.target.value)}
                   prefix={<CurrencyRupeeIcon className="size-4" />}
                 />
               </div>
@@ -974,8 +994,9 @@ export default function NewSalePage() {
                 <FieldLabel>Other Expense</FieldLabel>
                 <Input
                   type="number"
-                  value={otherExpense}
-                  onChange={(e) => setOtherExpense(Number(e.target.value))}
+                  value={otherInput}
+                  placeholder="0"
+                  onChange={(e) => setOtherExpense(e.target.value)}
                   prefix={<CurrencyRupeeIcon className="size-4" />}
                 />
               </div>
@@ -983,8 +1004,9 @@ export default function NewSalePage() {
                 <FieldLabel>Round Amount</FieldLabel>
                 <Input
                   type="number"
-                  value={roundAmt}
-                  onChange={(e) => setRoundAmt(Number(e.target.value))}
+                  value={roundInput}
+                  placeholder="0"
+                  onChange={(e) => setRoundAmt(e.target.value)}
                   prefix={<CurrencyRupeeIcon className="size-4" />}
                 />
               </div>
@@ -1002,18 +1024,21 @@ export default function NewSalePage() {
                 { label: "Total Basic", val: summary.totalBasic, muted: false },
                 ...(summary.cgst > 0 || summary.sgst > 0
                   ? [
-                    { label: "CGST", val: summary.cgst, muted: true },
-                    { label: "SGST", val: summary.sgst, muted: true },
+                    { label: "CGST", val: summary.cgst, muted: true,
+                      account: taxAccounts?.SALES_CGST?.account_name || "Sales CGST" },
+                    { label: "SGST", val: summary.sgst, muted: true,
+                      account: taxAccounts?.SALES_SGST?.account_name || "Sales SGST" },
                   ]
                   : summary.igst > 0
-                    ? [{ label: "IGST", val: summary.igst, muted: true }]
+                    ? [{ label: "IGST", val: summary.igst, muted: true,
+                      account: taxAccounts?.SALES_IGST?.account_name || "Sales IGST" }]
                     : []),
                 { label: "Total Tax", val: summary.totalTax, muted: false },
                 { label: "Total Discount", val: summary.totalDiscount, muted: true },
                 { label: "Freight", val: summary.freight, muted: true },
                 { label: "Other Expense", val: summary.otherExpense, muted: true },
                 { label: "Round Off", val: summary.roundAmt, muted: true },
-              ].map(({ label, val, muted }) => (
+              ].map(({ label, val, muted, account }: { label: string; val: number; muted: boolean; account?: string }) => (
                 <div key={label} className="flex items-center justify-between">
                   <span
                     className={
@@ -1023,6 +1048,9 @@ export default function NewSalePage() {
                     }
                   >
                     {label}
+                    {account && (
+                      <span className="block text-[10px] text-primary">→ {account} (Credit)</span>
+                    )}
                   </span>
                   <span
                     className={
@@ -1046,6 +1074,12 @@ export default function NewSalePage() {
             </div>
           </Card>
         </div>
+
+        {saving && (
+          <p className="text-center text-sm font-medium text-primary">
+            Saving sale &amp; sending receipt email... please wait, don&apos;t click Save again.
+          </p>
+        )}
 
         {/* Bottom actions */}
         <div className="flex flex-wrap justify-center gap-3 pb-4">
@@ -1081,6 +1115,7 @@ export default function NewSalePage() {
         open={itemModal}
         onClose={() => setItemModal(false)}
         onSelect={handleSelectItem}
+        branchType={branchType}
       />
       <CustomerModal
         open={customerModal}

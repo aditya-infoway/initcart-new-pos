@@ -1,4 +1,4 @@
-// src/app/pages/sales-master/b2b-sales/index.tsx
+// src/app/pages/sales-master/b2b-sales/index.tsx(theme)
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
@@ -11,7 +11,7 @@ import {
   ArrowDownTrayIcon, ArrowPathIcon, CubeIcon, EyeIcon,
   FunnelIcon, MagnifyingGlassIcon, PlusIcon, XMarkIcon,
   CheckCircleIcon, InformationCircleIcon, BuildingOfficeIcon,
-  DocumentCheckIcon,
+  DocumentCheckIcon, PrinterIcon,
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -28,6 +28,8 @@ import { fuzzyFilter } from "@/utils/react-table/fuzzyFilter";
 import { Highlight } from "@/components/shared/Highlight";
 import { ensureString } from "@/utils/ensureString";
 import { usePermission } from "@/hooks/usePermissions";
+import { printInvoiceA4 } from "@/utils/printInvoiceA4";
+import { invoiceDataFromPayload } from "@/utils/invoiceFromPayload";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 interface B2BSaleItem {
@@ -59,6 +61,7 @@ interface B2BSale {
   items?: B2BSaleItem[];
   note?: string;
   created_by_name?: string;
+  invoice?: any;
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -100,6 +103,23 @@ function DetailDrawer({
 
   const totalItems = sale?.items?.length || 0;
   const verifiedItems = sale?.items?.filter((i) => i.is_stock_updated).length || 0;
+
+  // ── Print A4 invoice ──
+  const handlePrintA4 = () => {
+    if (!sale?.invoice) {
+      toast.error("Invoice data not available - backend update pending.");
+      return;
+    }
+    const ok = printInvoiceA4(
+      invoiceDataFromPayload(sale.invoice, {
+        title: "TAX INVOICE",
+        buyerLabel: "Bill To",
+        invoiceNoLabel: "Sale No",
+        dateLabel: "Sale Date",
+      })
+    );
+    if (!ok) toast.error("Popup blocked - please allow popups for this site.");
+  };
 
   return (
     <Transition appear show={!!sale} as={Fragment}>
@@ -284,6 +304,9 @@ function DetailDrawer({
               Cancel unverified items → stock recovered
             </span>
             <div className="flex gap-2">
+              <Button variant="outlined" color="primary" className="gap-1.5" onClick={handlePrintA4}>
+                <PrinterIcon className="size-4" /> Print A4
+              </Button>
               {sale?.status === "pending" && (
                 <Button color="error" className="gap-1.5" disabled={cancelling}
                   onClick={() => onCancel(sale.id)}>
@@ -643,7 +666,7 @@ export default function B2BSalesListPage() {
             </Button>
             {canAdd && (
               <Button color="primary" className="h-9 gap-2 rounded-md px-4 text-sm"
-                onClick={() => navigate("/b2b-sales/create")}>
+                onClick={() => navigate("/b2bsalescreate")}>
                 <PlusIcon className="size-4" />
                 <span>New B2B Sale</span>
               </Button>

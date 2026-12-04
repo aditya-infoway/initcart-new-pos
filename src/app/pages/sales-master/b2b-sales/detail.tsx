@@ -1,8 +1,9 @@
+// src/app/pages/sales-master/b2b-sales/detail.tsx(theme)
 import {
   ArrowLeftIcon, ArrowPathIcon, CheckCircleIcon,
   CubeIcon, BuildingOfficeIcon, CalendarDaysIcon,
   DocumentCheckIcon, XMarkIcon, InformationCircleIcon,
-  ExclamationTriangleIcon,
+  ExclamationTriangleIcon, PrinterIcon,
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
 import { useEffect, useMemo, useState } from "react";
@@ -11,6 +12,8 @@ import { useNavigate, useParams } from "react-router";
 import { Page } from "@/components/shared/Page";
 import { Badge, Button, Table, THead, TBody, Tr, Th, Td } from "@/components/ui";
 import { Get, Post, toasterrormsg, toastsuccessmsg, formatDateDDMMYYYY } from "@/ApiHelper";
+import { printInvoiceA4 } from "@/utils/printInvoiceA4";
+import { invoiceDataFromPayload } from "@/utils/invoiceFromPayload";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 interface B2BSaleItem {
@@ -42,6 +45,7 @@ interface B2BSale {
   items?: B2BSaleItem[];
   note?: string;
   created_by_name?: string;
+  invoice?: any;
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -119,6 +123,23 @@ export default function B2BSaleDetailPage() {
   };
 
   useEffect(() => { load(); }, [id]);
+
+  // ── Print A4 invoice ──
+  const handlePrintA4 = () => {
+    if (!sale?.invoice) {
+      toasterrormsg("Invoice data not available - backend update pending");
+      return;
+    }
+    const ok = printInvoiceA4(
+      invoiceDataFromPayload(sale.invoice, {
+        title: "TAX INVOICE",
+        buyerLabel: "Bill To",
+        invoiceNoLabel: "Sale No",
+        dateLabel: "Sale Date",
+      })
+    );
+    if (!ok) toasterrormsg("Popup blocked - please allow popups for this site");
+  };
 
   // ── Cancel Sale ──
   const handleCancelSale = async () => {
@@ -199,9 +220,14 @@ export default function B2BSaleDetailPage() {
               <p className="mt-0.5 text-sm text-gray-500 dark:text-dark-300">B2B Sale Detail</p>
             </div>
           </div>
-          <Badge color={STATUS_COLOR[sale.status] as any} variant="soft" className="text-xs font-semibold">
-            {STATUS_LABEL[sale.status]}
-          </Badge>
+          <div className="flex items-center gap-2">
+            <Button variant="outlined" color="primary" className="h-8 gap-2 rounded-md px-3 text-sm" onClick={handlePrintA4}>
+              <PrinterIcon className="size-4" /> Print A4
+            </Button>
+            <Badge color={STATUS_COLOR[sale.status] as any} variant="soft" className="text-xs font-semibold">
+              {STATUS_LABEL[sale.status]}
+            </Badge>
+          </div>
         </div>
 
         {/* Sale Header */}
@@ -364,4 +390,3 @@ export default function B2BSaleDetailPage() {
     </Page>
   );
 }
-

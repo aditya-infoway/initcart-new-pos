@@ -1,4 +1,4 @@
-// src/app/pages/purchase-master/data.ts
+// src/app/pages/purchase-master/data.ts(theme)
 
 export interface PurchaseItemLine {
   itemName: string;

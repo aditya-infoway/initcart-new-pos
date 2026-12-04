@@ -1,29 +1,42 @@
+// src/app/pages/sales-master/sales-entry/index.tsx
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
 import {
-  getCoreRowModel, getFilteredRowModel, getPaginationRowModel,
-  getSortedRowModel, SortingState, useReactTable,
-  ColumnDef, CellContext, RowSelectionState,
+  getCoreRowModel, getSortedRowModel, SortingState, PaginationState,
+  useReactTable, ColumnDef, CellContext,
 } from "@tanstack/react-table";
 import {
   ArrowDownTrayIcon, ArrowPathIcon, BanknotesIcon,
   CubeIcon, CurrencyRupeeIcon, EyeIcon, FunnelIcon,
-  MagnifyingGlassIcon, PlusIcon, ReceiptRefundIcon,
+  MagnifyingGlassIcon, PlusIcon, PrinterIcon, ReceiptRefundIcon,
   ShoppingCartIcon, XMarkIcon,
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
+import * as XLSX from "xlsx";
 
 import { Page } from "@/components/shared/Page";
 import { Badge, Button, Input, Table, THead, TBody, Tr, Th, Td, Card } from "@/components/ui";
-import { Get, toasterrormsg, formatDateDDMMYYYY } from "@/ApiHelper";
+import { Get, toasterrormsg, toastsuccessmsg, formatDateDDMMYYYY } from "@/ApiHelper";
 import { MasterTable } from "@/app/pages/master/shared/MasterTable";
-import { fuzzyFilter } from "@/utils/react-table/fuzzyFilter";
 import { Highlight } from "@/components/shared/Highlight";
+import { Listbox } from "@/components/shared/form/StyledListbox";
 import { ensureString } from "@/utils/ensureString";
 import { usePermission } from "@/hooks/usePermissions";
+import { SaleReceiptModal } from "./SaleReceiptModal";
+
+const SEARCH_DELAY_MS = 300;
+const EXPORT_PAGE_SIZE = 5000;
+const ITEMS_PER_PAGE = 10;
+
+const TERMS_OPTIONS = [
+  { id: "", label: "All Terms" },
+  { id: "cash", label: "Cash" },
+  { id: "bank", label: "Bank" },
+  { id: "credit", label: "Credit" },
+];
 
 // ── Types ─────────────────────────────────────────────────────────────────
 interface SaleItem {
@@ -105,6 +118,13 @@ function mapApiSale(raw: any): SaleRecord {
 
 // ── Items Detail Drawer ────────────────────────────────────────────────────
 function ItemsDrawer({ isOpen, onClose, sale }: { isOpen: boolean; onClose: () => void; sale: SaleRecord | null }) {
+  const [page, setPage] = useState(1);
+  useEffect(() => { setPage(1); }, [sale?.id]);
+
+  const totalPages = Math.max(1, Math.ceil((sale?.items.length ?? 0) / ITEMS_PER_PAGE));
+  const offset = (page - 1) * ITEMS_PER_PAGE;
+  const pageItems = sale?.items.slice(offset, offset + ITEMS_PER_PAGE) ?? [];
+
   return (
     <Transition appear show={isOpen} as={Fragment}>
       <Dialog as="div" className="relative z-100" onClose={onClose}>
@@ -201,9 +221,9 @@ function ItemsDrawer({ isOpen, onClose, sale }: { isOpen: boolean; onClose: () =
                           No items found.
                         </Td>
                       </Tr>
-                    ) : sale.items.map((item, i) => (
+                    ) : pageItems.map((item, i) => (
                       <Tr key={i} className="dark:border-b-dark-500 border-b border-gray-100 transition-colors hover:bg-gray-50 dark:hover:bg-dark-800">
-                        <Td className="px-4 py-3 text-gray-400 text-xs">{i + 1}</Td>
+                        <Td className="px-4 py-3 text-gray-400 text-xs">{offset + i + 1}</Td>
                         <Td className="px-4 py-3 font-semibold text-gray-800 dark:text-dark-100">{item.itemName}</Td>
                         <Td className="px-4 py-3 text-xs text-gray-500">{item.hsnCode}</Td>
                         <Td className="px-4 py-3 text-center">
@@ -254,6 +274,15 @@ function ItemsDrawer({ isOpen, onClose, sale }: { isOpen: boolean; onClose: () =
                   </TBody>
                 </Table>
               </div>
+              {totalPages > 1 && (
+                <div className="flex items-center justify-center gap-3 border-t border-gray-200 px-4 py-3 dark:border-dark-600">
+                  <Button variant="outlined" className="h-8 px-3 text-xs" disabled={page === 1}
+                    onClick={() => setPage(p => p - 1)}>Previous</Button>
+                  <span className="text-xs text-gray-500">Page {page} of {totalPages}</span>
+                  <Button variant="outlined" className="h-8 px-3 text-xs" disabled={page === totalPages}
+                    onClick={() => setPage(p => p + 1)}>Next</Button>
+                </div>
+              )}
             </Card>
           </div>
 
@@ -270,72 +299,149 @@ function ItemsDrawer({ isOpen, onClose, sale }: { isOpen: boolean; onClose: () =
 // ── Main Page ─────────────────────────────────────────────────────────────
 export default function SalesRegisterPage() {
   const navigate = useNavigate();
-  const { canAdd, canView } = usePermission("/Addsalesitem");
+  const { canAdd } = usePermission("/Addsalesitem");
 
   const [records, setRecords] = useState<SaleRecord[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [overallTotal, setOverallTotal] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [globalFilter, setGlobalFilter] = useState("");
-  const [sorting, setSorting] = useState<SortingState>([]);
-  const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
-  const [showFilter, setShowFilter] = useState(false);
-  const [filterTerms, setFilterTerms] = useState("all");
-  const [selectedSale, setSelectedSale] = useState<SaleRecord | null>(null);
+  const [exporting, setExporting] = useState(false);
 
+  const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [showFilter, setShowFilter] = useState(false);
+  const [filterTerms, setFilterTerms] = useState("");
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 15 });
+
+  const [selectedSale, setSelectedSale] = useState<SaleRecord | null>(null);
+  const [receiptId, setReceiptId] = useState<number | null>(null);
+  const reqIdRef = useRef(0); // ignore late responses
+
+  const goToFirstPage = useCallback(() => {
+    setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+  }, []);
+
+  // Search debounce
+  useEffect(() => {
+    const t = setTimeout(() => {
+      if (search.trim() === debouncedSearch) return;
+      setDebouncedSearch(search.trim());
+      goToFirstPage();
+    }, SEARCH_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [search, debouncedSearch, goToFirstPage]);
+
+  const buildParams = useCallback((page: number, pageSize: number) => {
+    const params: Record<string, string | number> = { light: 1, page, page_size: pageSize };
+    if (debouncedSearch) params.search = debouncedSearch;
+    if (filterTerms) params.terms = filterTerms;
+    return params;
+  }, [debouncedSearch, filterTerms]);
+
+  const fetchPage = useCallback(async (params: Record<string, string | number>) => {
+    const res: any = await Get("pos/salesentry-list/", params);
+    const body = res?.data ?? res;
+    const rows: any[] = Array.isArray(body?.results) ? body.results
+      : Array.isArray(body) ? body : [];
+    return {
+      rows: rows.map(mapApiSale),
+      count: Number(body?.count ?? rows.length),
+      overallTotal: Number(body?.overall_total ?? 0),
+      hasNext: Boolean(body?.next),
+    };
+  }, []);
+
+  // Fetch only the current page
   const fetchSales = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     try {
-      const res = await Get("pos/salesentry-list/", { page: 1, page_size: 1000 }) as any;
-      const body = res?.data ?? res;
-      const rows: any[] = Array.isArray(body?.results) ? body.results
-        : Array.isArray(body?.data) ? body.data
-        : Array.isArray(body) ? body : [];
-      setRecords(rows.map(mapApiSale));
-    } catch {
+      const data = await fetchPage(buildParams(pagination.pageIndex + 1, pagination.pageSize));
+      if (reqId !== reqIdRef.current) return;
+      setRecords(data.rows);
+      setTotalCount(data.count);
+      setOverallTotal(data.overallTotal);
+    } catch (err: any) {
+      if (reqId !== reqIdRef.current) return;
+      if (err?.response?.status === 404 && pagination.pageIndex > 0) {
+        goToFirstPage();
+        return;
+      }
       toasterrormsg("Failed to fetch sales records.");
+      setRecords([]);
+      setTotalCount(0);
+      setOverallTotal(0);
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, []);
+  }, [fetchPage, buildParams, pagination.pageIndex, pagination.pageSize, goToFirstPage]);
 
   useEffect(() => { fetchSales(); }, [fetchSales]);
 
-  const TERMS_OPTIONS = useMemo(() =>
-    ["all", ...Array.from(new Set(records.map(r => r.paymentTerms).filter(Boolean)))],
-    [records]);
-
-  const filtered = useMemo(() => {
-    if (filterTerms === "all") return records;
-    return records.filter(r => r.paymentTerms === filterTerms);
-  }, [records, filterTerms]);
-
-  // Summary totals
+  // Totals of the visible page
   const totals = useMemo(() => ({
-    totalBasic:    filtered.reduce((s, r) => s + r.totalBasic, 0),
-    totalTax:      filtered.reduce((s, r) => s + r.totalTax, 0),
-    for_:          filtered.reduce((s, r) => s + r.for_, 0),
-    grandTotal:    filtered.reduce((s, r) => s + r.grandTotal, 0),
-  }), [filtered]);
+    totalBasic:    records.reduce((s, r) => s + r.totalBasic, 0),
+    totalTax:      records.reduce((s, r) => s + r.totalTax, 0),
+    for_:          records.reduce((s, r) => s + r.for_, 0),
+    grandTotal:    records.reduce((s, r) => s + r.grandTotal, 0),
+  }), [records]);
 
-  const handleExport = () => {
-    const headers = ["SR","Date","Terms","Party Name","Bill No","Due Date","Narration","Total Basic","Total Tax","F+O+R","Grand Total","Items"];
-    const rows = filtered.map((r, i) => [
-      i + 1, r.date, r.paymentTerms, r.customerName, r.billNo,
-      r.dueDate ?? "—", r.narration, r.totalBasic, r.totalTax,
-      r.for_, r.grandTotal, r.items.length,
-    ]);
-    const csv = [headers, ...rows].map(r => r.join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a"); a.href = url; a.download = "sales_register.csv"; a.click();
-    URL.revokeObjectURL(url);
+  const hasActiveFilters = filterTerms !== "";
+
+  const changeTerms = (value: string) => {
+    setFilterTerms(value);
+    goToFirstPage();
+  };
+
+  // Excel: all filtered records, fetched only when the button is clicked
+  const handleExport = async () => {
+    if (totalCount === 0) { toasterrormsg("No data to export."); return; }
+    setExporting(true);
+    try {
+      const all: SaleRecord[] = [];
+      for (let page = 1; ; page++) {
+        const data = await fetchPage(buildParams(page, EXPORT_PAGE_SIZE));
+        all.push(...data.rows);
+        if (!data.hasNext) break;
+      }
+      if (all.length === 0) { toasterrormsg("No data to export."); return; }
+
+      const headers = ["SR No", "Date", "Terms", "Customer Name", "Bill No", "Due Date", "Narration",
+        "Total Basic (₹)", "Total Tax (₹)", "F+O+R (₹)", "Grand Total (₹)"];
+      const rows: (string | number)[][] = all.map((r, i) => [
+        i + 1, r.date || "-", r.paymentTerms || "-", r.customerName || "-", r.billNo || "-",
+        r.dueDate || "-", r.narration || "-", r.totalBasic.toFixed(2), r.totalTax.toFixed(2),
+        r.for_.toFixed(2), r.grandTotal.toFixed(2),
+      ]);
+      const grand = all.reduce((s, r) => s + r.grandTotal, 0);
+      rows.push(["", "", "", "TOTAL", "", "", "", "", "", "", grand.toFixed(2)]);
+
+      const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+      ws["!cols"] = [6, 12, 10, 25, 15, 12, 30, 15, 15, 12, 15].map(wch => ({ wch }));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Sales Register");
+      XLSX.writeFile(wb, `Sales_Register_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toastsuccessmsg(`Exported ${all.length} records successfully.`);
+    } catch (err) {
+      console.error("Export error:", err);
+      toasterrormsg("Export failed.");
+    } finally {
+      setExporting(false);
+    }
   };
 
   const columns = useMemo<ColumnDef<SaleRecord>[]>(() => [
     {
       id: "srNo", header: "#", size: 55, enableSorting: false, enableGlobalFilter: false,
-      cell: ({ row }: CellContext<SaleRecord, unknown>) => (
-        <span className="text-gray-400 dark:text-dark-400">{row.index + 1}</span>
-      ),
+      cell: ({ row, table }: CellContext<SaleRecord, unknown>) => {
+        const { pageIndex, pageSize } = table.getState().pagination;
+        return (
+          <span className="text-gray-400 dark:text-dark-400">
+            {pageIndex * pageSize + row.index + 1}
+          </span>
+        );
+      },
     },
     {
       id: "date", accessorKey: "date", header: "Date",
@@ -350,7 +456,12 @@ export default function SalesRegisterPage() {
       cell: ({ getValue }: CellContext<SaleRecord, unknown>) => {
         const v = String(getValue() ?? "");
         return (
-          <Badge color={v === "Cash" ? "success" : "info"} variant="soft">{v || "—"}</Badge>
+          <Badge
+            color={v.toLowerCase() === "cash" ? "success" : v.toLowerCase() === "credit" ? "warning" : "info"}
+            variant="soft"
+          >
+            {v || "—"}
+          </Badge>
         );
       },
     },
@@ -436,7 +547,7 @@ export default function SalesRegisterPage() {
       ),
     },
     {
-      id: "items", header: "Items", size: 80, enableSorting: false, enableGlobalFilter: false,
+      id: "items", header: "Action", size: 110, enableSorting: false, enableGlobalFilter: false,
       cell: ({ row }: CellContext<SaleRecord, unknown>) => (
         <div className="flex items-center gap-2">
           <span className="tabular-nums font-medium text-gray-700 dark:text-dark-200">
@@ -446,27 +557,28 @@ export default function SalesRegisterPage() {
             onClick={() => setSelectedSale(row.original)} title="View Items">
             <EyeIcon className="size-3.5" />
           </Button>
+          <Button isIcon variant="flat" className="size-7 rounded-full"
+            onClick={() => setReceiptId(row.original.id)} title="Print Receipt">
+            <PrinterIcon className="size-3.5" />
+          </Button>
         </div>
       ),
     },
   ], []);
 
   const table = useReactTable({
-    data: filtered,
+    data: records,
     columns,
-    state: { globalFilter, sorting, rowSelection },
-    enableRowSelection: true,
+    state: { globalFilter: debouncedSearch, sorting, pagination },
     getRowId: (row) => String(row.id),
-    filterFns: { fuzzy: fuzzyFilter },
-    globalFilterFn: fuzzyFilter,
-    onGlobalFilterChange: setGlobalFilter,
+    manualPagination: true,
+    manualFiltering: true,
+    pageCount: Math.max(1, Math.ceil(totalCount / pagination.pageSize)),
+    rowCount: totalCount,
     onSortingChange: setSorting,
-    onRowSelectionChange: setRowSelection,
+    onPaginationChange: setPagination,
     getCoreRowModel: getCoreRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
     getSortedRowModel: getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    initialState: { pagination: { pageSize: 15 } },
   });
 
   return (
@@ -481,7 +593,7 @@ export default function SalesRegisterPage() {
             </h2>
             <p className="mt-1 text-sm text-gray-500 dark:text-dark-300">
               <span className="font-semibold text-gray-800 dark:text-dark-100">
-                {table.getFilteredRowModel().rows.length}
+                {totalCount}
               </span> records
             </p>
           </div>
@@ -490,11 +602,19 @@ export default function SalesRegisterPage() {
               onClick={() => setShowFilter(v => !v)}>
               <FunnelIcon className={clsx("size-4", showFilter && "text-primary")} />
               <span>Filters</span>
+              {hasActiveFilters && <Badge color="error" className="text-xs">1</Badge>}
             </Button>
+            {hasActiveFilters && (
+              <Button variant="soft" color="error" className="h-9 gap-2 rounded-md px-3 text-sm"
+                onClick={() => changeTerms("")}>
+                <XMarkIcon className="size-4" />
+                <span>Clear Filters</span>
+              </Button>
+            )}
             <Button variant="outlined" className="h-9 gap-2 rounded-md px-3 text-sm"
-              onClick={handleExport}>
+              onClick={handleExport} disabled={exporting}>
               <ArrowDownTrayIcon className="size-4 text-success-600" />
-              <span>Export Excel</span>
+              <span>{exporting ? "Exporting..." : "Export Excel"}</span>
             </Button>
             <Button variant="outlined" className="h-9 gap-2 rounded-md px-3 text-sm"
               onClick={fetchSales} disabled={loading}>
@@ -512,30 +632,39 @@ export default function SalesRegisterPage() {
         </div>
 
         {/* Summary cards */}
-        <div className="px-(--margin-x) mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="px-(--margin-x) mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           {[
             { label: "Total Basic",    value: totals.totalBasic, bg: "bg-gradient-to-br from-primary-500 to-primary-700",   Icon: ShoppingCartIcon },
             { label: "Total Tax",      value: totals.totalTax,   bg: "bg-gradient-to-br from-amber-500 to-amber-600",        Icon: ReceiptRefundIcon },
             { label: "F + O + R",      value: totals.for_,       bg: "bg-gradient-to-br from-purple-500 to-purple-700",      Icon: CurrencyRupeeIcon },
-            { label: "Grand Total",    value: totals.grandTotal, bg: "bg-gradient-to-br from-emerald-500 to-emerald-700",    Icon: BanknotesIcon },
+            { label: "Page Total",     value: totals.grandTotal, bg: "bg-gradient-to-br from-emerald-500 to-emerald-700",    Icon: BanknotesIcon },
+            { label: `Grand Total (All ${totalCount} records)`, value: overallTotal, bg: "bg-gradient-to-br from-blue-500 to-blue-700", Icon: BanknotesIcon },
           ].map(({ label, value, bg, Icon }) => (
             <div key={label} className={clsx("relative overflow-hidden rounded-xl p-4 text-white shadow-md", bg)}>
               <div className="pointer-events-none absolute -right-2 -top-2 size-14 rounded-full bg-white/10" />
               <div className="mb-2 grid size-8 place-items-center rounded-lg bg-white/20">
                 <Icon className="size-4 text-white" />
               </div>
-              <p className="text-xl font-bold tabular-nums">₹{value.toLocaleString()}</p>
+              <p className="text-xl font-bold tabular-nums">₹{value.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
               <p className="mt-0.5 text-xs font-medium text-white/80">{label}</p>
             </div>
           ))}
         </div>
 
         {/* Search */}
-        <div className="px-(--margin-x) mt-4 max-w-sm">
-          <Input value={globalFilter} onChange={e => setGlobalFilter(e.target.value)}
+        <div className="px-(--margin-x) mt-4 flex max-w-md items-center gap-2">
+          <div className="flex-1">
+          <Input value={search} onChange={e => setSearch(e.target.value)}
             prefix={<MagnifyingGlassIcon className="size-4" />}
             classNames={{ input: "h-9 text-sm focus:ring-3 ring-primary-500/50" }}
-            placeholder="Search bill no, party, narration..." />
+            placeholder="Search by Bill No, Customer Name..." />
+          </div>
+          {search && (
+            <Button isIcon variant="flat" className="size-9 rounded-full"
+              onClick={() => setSearch("")} title="Clear search">
+              <XMarkIcon className="size-4" />
+            </Button>
+          )}
         </div>
 
         {/* Filter panel */}
@@ -545,16 +674,13 @@ export default function SalesRegisterPage() {
               <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-dark-300">
                 Payment Terms
               </p>
-              <div className="flex flex-wrap gap-2">
-                {TERMS_OPTIONS.map(t => (
-                  <button key={t} onClick={() => setFilterTerms(t)}
-                    className={clsx("rounded-full px-3 py-1 text-xs font-medium transition-colors capitalize",
-                      filterTerms === t
-                        ? "bg-primary text-white"
-                        : "border border-gray-300 bg-white text-gray-600 hover:border-primary hover:text-primary dark:border-dark-500 dark:bg-dark-700 dark:text-dark-200")}>
-                    {t === "all" ? "All Terms" : t}
-                  </button>
-                ))}
+              <div className="max-w-xs">
+                <Listbox
+                  data={TERMS_OPTIONS}
+                  value={TERMS_OPTIONS.find(t => t.id === filterTerms) ?? TERMS_OPTIONS[0]}
+                  onChange={(t: any) => changeTerms(t.id)}
+                  displayField="label"
+                />
               </div>
             </div>
           </div>
@@ -570,6 +696,12 @@ export default function SalesRegisterPage() {
 
       {/* Items Detail Drawer */}
       <ItemsDrawer isOpen={!!selectedSale} onClose={() => setSelectedSale(null)} sale={selectedSale} />
+
+      <SaleReceiptModal
+        saleId={receiptId}
+        open={receiptId !== null}
+        onClose={() => setReceiptId(null)}
+      />
     </Page>
   );
 }

@@ -1,12 +1,15 @@
+
+// src/app/pages/sales-master/sales-entry/CustomerModal.tsx
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
 import { MagnifyingGlassIcon, PlusIcon, UserIcon, XMarkIcon } from "@heroicons/react/24/outline";
-import clsx from "clsx";
+import { State } from "country-state-city";
 import { Fragment, useEffect, useState } from "react";
-import { useForm } from "react-hook-form";
+import { Controller, useForm } from "react-hook-form";
 
-import { Button, Input } from "@/components/ui";
+import { Listbox } from "@/components/shared/form/StyledListbox";
+import { Button, Input, Textarea } from "@/components/ui";
 import { Get, Post, toastsuccessmsg, toasterrormsg } from "@/ApiHelper";
 import { Customer, mapApiCustomer } from "./data";
 
@@ -20,6 +23,11 @@ interface CustomerForm {
   account_name: string; state: string; mobile: string; address: string;
 }
 
+const STATE_OPTIONS = State.getStatesOfCountry("IN").map((s) => ({
+  id: s.name,
+  label: s.name,
+}));
+
 export function CustomerModal({ open, onClose, onSelect }: Props) {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(false);
@@ -27,7 +35,9 @@ export function CustomerModal({ open, onClose, onSelect }: Props) {
   const [showAdd, setShowAdd] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const { register, handleSubmit, reset, formState: { errors } } = useForm<CustomerForm>();
+  const { register, control, handleSubmit, reset, formState: { errors } } = useForm<CustomerForm>({
+    defaultValues: { account_name: "", state: "", mobile: "", address: "" },
+  });
 
   const fetchCustomers = () => {
     setLoading(true);
@@ -52,7 +62,7 @@ export function CustomerModal({ open, onClose, onSelect }: Props) {
 
   const onAddSubmit = async (data: CustomerForm) => {
     if (!data.account_name.trim()) { toasterrormsg("Customer name is required."); return; }
-    if (!data.state.trim()) { toasterrormsg("State is required for GST calculation."); return; }
+    if (!data.state?.trim()) { toasterrormsg("State is required for GST calculation."); return; }
     setSaving(true);
     try {
       const res = await Post("pos/customer-create/", {
@@ -61,7 +71,8 @@ export function CustomerModal({ open, onClose, onSelect }: Props) {
         mobile: data.mobile,
         address: data.address,
       }) as any;
-      const newC = mapApiCustomer(res?.data?.customer ?? res?.data ?? { ...data, id: 0 });
+      const body = res?.data ?? res;
+      const newC = mapApiCustomer(body?.customer ?? body ?? { ...data, id: 0 });
       toastsuccessmsg("Customer created.");
       onSelect(newC);
       onClose();
@@ -132,14 +143,32 @@ export function CustomerModal({ open, onClose, onSelect }: Props) {
                   <Input {...register("account_name", { required: "Name is required" })}
                     label={<>Customer Name <span className="text-red-500">*</span></>}
                     placeholder="Enter customer name" error={errors.account_name?.message} />
-                  <Input {...register("state", { required: "State is required" })}
-                    label={<>State <span className="text-red-500">*</span></>}
-                    placeholder="e.g. Maharashtra" error={errors.state?.message} />
+                  <div>
+                    <label className="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-dark-200">
+                      State <span className="text-red-500">*</span>
+                    </label>
+                    <Controller
+                      name="state"
+                      control={control}
+                      rules={{ required: "State is required" }}
+                      render={({ field }) => (
+                        <Listbox
+                          data={STATE_OPTIONS}
+                          placeholder="Select State"
+                          value={STATE_OPTIONS.find((o) => o.id === field.value) ?? null}
+                          onChange={(o: any) => field.onChange(o.id)}
+                          displayField="label"
+                        />
+                      )}
+                    />
+                    {errors.state?.message && (
+                      <p className="mt-1 text-xs text-error">{errors.state.message}</p>
+                    )}
+                  </div>
                   <Input {...register("mobile")} label="Mobile" placeholder="Mobile number" />
                   <div>
                     <label className="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-dark-200">Address</label>
-                    <textarea {...register("address")} rows={2} placeholder="Address"
-                      className="w-full rounded-xl border border-gray-300 bg-white px-3.5 py-2.5 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 dark:border-dark-500 dark:bg-dark-800 dark:text-dark-100" />
+                    <Textarea {...register("address")} rows={2} placeholder="Address" />
                   </div>
                   <div className="flex gap-3 pt-2">
                     <Button type="submit" color="primary" className="flex-1" disabled={saving}>

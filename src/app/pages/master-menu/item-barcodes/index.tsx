@@ -1,4 +1,4 @@
-// src/app/pages/master-menu/item-barcodes/index.tsx
+// src/app/pages/master-menu/item-barcodes/index.tsx(theme)
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
@@ -6,17 +6,19 @@ import {
   ArrowPathIcon, MagnifyingGlassIcon, PrinterIcon,
   QrCodeIcon, XMarkIcon, CheckIcon, CheckCircleIcon,
   ClockIcon, SparklesIcon, CursorArrowRaysIcon,
-  PencilIcon, LockClosedIcon,
+  PencilIcon, LockClosedIcon, CameraIcon
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
-import { Fragment, useCallback, useEffect, useState, useMemo } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import Barcode from "react-barcode";
 
 import { Page } from "@/components/shared/Page";
 import { Badge, Button, Card, Input, Spinner, Table, TBody, Td, THead, Th, Tr, Checkbox } from "@/components/ui";
+import { toast } from "sonner";
 import { Get, Post, Put, toasterrormsg, toastsuccessmsg } from "@/ApiHelper";
 import { useAuthContext } from "@/app/contexts/auth/context";
 import { usePermission } from "@/hooks/usePermissions";
+import { isNativeApp, scanBarcodeWithCamera } from "@/utils/cameraBarcodeScanner";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -24,6 +26,7 @@ interface PendingVariant {
   variant_id: number;
   item_id: number;
   item_name: string;
+  entry_type?: string;
   size: string;
   color: string;
   mrp: number;
@@ -49,6 +52,7 @@ interface GeneratedVariant {
   unit: string;
   hsn_code: string;
   entry_type: string;
+  created_by_superadmin?: boolean;
 }
 
 interface PaginationInfo {
@@ -72,6 +76,12 @@ interface PrintItem {
   printKey: string;
 }
 
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+// Backend ka message (custom `message` ya DRF ka `detail`) nikalta hai
+const getErrMsg = (e: any, fallback: string): string =>
+  e?.response?.data?.message ?? e?.response?.data?.detail ?? fallback;
+
 // ── Label presets for print (TSC TE244) ──────────────────────────────────────
 
 const LABEL_PRESETS = [
@@ -79,6 +89,8 @@ const LABEL_PRESETS = [
   { id: "50x25_x2", label: "50×25 mm (2/row)", w: 50, h: 25, cols: 2, pageW: 102, pageH: 25, barH: 20, barW: 1.2, fs: 7 },
   { id: "50x30_x2", label: "50×30 mm (2/row)", w: 50, h: 30, cols: 2, pageW: 102, pageH: 30, barH: 25, barW: 1.2, fs: 7 },
   { id: "100x50_x1", label: "100×50 mm (1/row)", w: 100, h: 50, cols: 1, pageW: 102, pageH: 50, barH: 38, barW: 1.8, fs: 10 },
+  { id: "40x25_x2", label: "40×25 mm (2/row)", w: 40, h: 25, cols: 2, pageW: 82, pageH: 25, barH: 22, barW: 1.0, fs: 7 },
+  { id: "100x30_x1", label: "100×30 mm (1/row)", w: 100, h: 30, cols: 1, pageW: 102, pageH: 30, barH: 25, barW: 1.6, fs: 8 },
   { id: "58x40_x1", label: "58×40 mm (1/row)", w: 58, h: 40, cols: 1, pageW: 60, pageH: 40, barH: 30, barW: 1.4, fs: 9 },
 ] as const;
 type PresetId = typeof LABEL_PRESETS[number]["id"];
@@ -204,7 +216,8 @@ function printInNewWindow(items: PrintItem[], preset: typeof LABEL_PRESETS[numbe
     *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
     @page{size:${preset.pageW}mm ${preset.pageH}mm;margin:0}
     html,body{width:${preset.pageW}mm;background:#fff;font-family:Arial,sans-serif}
-    .grid{display:grid;grid-template-columns:repeat(${preset.cols},${preset.w}mm);row-gap:0}
+    .grid{display:grid;grid-template-columns:repeat(${preset.cols},${preset.w}mm);column-gap:${preset.cols > 1 ? Math.max(0, preset.pageW - preset.cols * preset.w) : 0}mm;row-gap:0}
+    .label:nth-child(${preset.cols}n)::after{content:"";display:block;page-break-after:always;break-after:page}
     .label{width:${preset.w}mm;height:${preset.h}mm;padding:1mm 1.5mm;border:.2mm solid #ccc;
       display:flex;flex-direction:column;justify-content:center;align-items:center;overflow:hidden;
       page-break-inside:avoid;break-inside:avoid}
@@ -331,33 +344,45 @@ function PrintModal({
 // ── Main Page ────────────────────────────────────────────────────────────────
 
 export default function ItemBarcodesPage() {
-  // ── role-based access (mirrors ItemImportPage.tsx pattern) ──────────────
+  // ── role-based access ───────────────────────────────────────────────────
   const { user } = useAuthContext();
   const role = (user as any)?.role;
   const isSuperAdmin = role === "superadmin";
   const isEmployee = role === "employee";
 
-  // ✅ Employee gets the exact same access as superadmin on this page —
-  // Generate / Reset / Edit-barcode actions no longer depend on the
-  // permission table for these two roles, only as a fallback for any
-  // other role (same shape as `canImport` in ItemImportPage.tsx).
+  // PENDING tab se barcode generate / manual add:
+  // company + manual dono items ke liye superadmin / employee / permitted user.
+  // (Final authority backend permission class hai.)
   const hasFullAccess = isSuperAdmin || isEmployee;
   const { canAdd, canEdit } = usePermission("/PendingBarcodes");
   const canGenerate = hasFullAccess || canAdd;
 
-  // Superadmin: hamesha full access (company + manual dono), permission
-  // table se independent — pehle jaisa hi.
-  //
-  // Employee: ab sirf `canEdit` permission true hone par hi full access
-  // milega (company + manual dono). Agar canEdit false hai to employee ko
-  // bhi edit button nahi dikhega — superadmin jaisa automatic bypass nahi.
-  //
-  // Koi aur role: sirf manual entry_type wale items, wo bhi sirf canEdit
-  // permission hone par.
-  const canEditBarcode = (entryType: string | undefined): boolean => {
+  // GENERATED tab me EXISTING barcode edit:
+  //  - superadmin                  : company + manual dono
+  //  - baaki (employee / branch)   : sirf 'manual' item, jo superadmin-created
+  //                                  na ho, aur sirf canEdit permission par
+  //  - company item                : sirf superadmin
+  const canEditBarcode = (v: GeneratedVariant): boolean => {
     if (isSuperAdmin) return true;
-    if (isEmployee) return canEdit;
-    return canEdit && (entryType || "manual") === "manual";
+    if (!canEdit) return false;
+    if ((v.entry_type || "manual") !== "manual") return false;
+    if (v.created_by_superadmin) return false;
+    return true;
+  };
+
+  const lockReason = (v: GeneratedVariant): string => {
+    if ((v.entry_type || "manual") !== "manual") return "Company item — only superadmin can edit its barcode";
+    if (v.created_by_superadmin) return "Superadmin-created item — only superadmin can edit";
+    return "You don't have edit permission for this page";
+  };
+
+  // PENDING tab: item-wise generate / manual add.
+  //  - manual item                      : canGenerate wale sabhi
+  //  - company / b2b (non-manual) item  : SIRF superadmin + employee
+  const canAssignItem = (entryType?: string): boolean => {
+    if (!canGenerate) return false;
+    if ((entryType || "manual") === "manual") return true;
+    return isSuperAdmin || isEmployee;
   };
 
   const [tab, setTab] = useState<"pending" | "generated">("pending");
@@ -379,6 +404,7 @@ export default function ItemBarcodesPage() {
   const [manualInputs, setManualInputs] = useState<Map<number, string>>(new Map());
   const [stockInputs, setStockInputs] = useState<Map<number, string>>(new Map());
   const [stockSaving, setStockSaving] = useState<Set<number>>(new Set());
+  const [barcodeChecking, setBarcodeChecking] = useState<Set<number>>(new Set());
   const [bulkLoading, setBulkLoading] = useState(false);
   const [printQtys, setPrintQtys] = useState<Map<number, number>>(new Map());
 
@@ -461,6 +487,7 @@ export default function ItemBarcodesPage() {
   const handleTabChange = (t: "pending" | "generated") => {
     setTab(t);
     setSelectedIds(new Set());
+    cancelEditBarcode();
     if (t === "pending") fetchPending(1, pendingPage.page_size, debouncedPS);
     if (t === "generated") fetchGenerated(1, generatedPage.page_size, debouncedGS);
   };
@@ -480,6 +507,10 @@ export default function ItemBarcodesPage() {
   // ── Generate single ────────────────────────────────────────────────────────
   const handleGenerateSingle = async (v: PendingVariant) => {
     if (!canGenerate) { toasterrormsg("You don't have permission to generate barcodes."); return; }
+    if (!canAssignItem(v.entry_type)) {
+      toasterrormsg("Company items par barcode sirf superadmin ya employee add/generate kar sakta hai.");
+      return;
+    }
     const manual = manualInputs.get(v.variant_id)?.trim() ?? "";
     try {
       const res = await Post(`pos/barcodes/generate/${v.variant_id}/`, manual ? { barcode: manual } : {}) as any;
@@ -491,7 +522,7 @@ export default function ItemBarcodesPage() {
         fetchGenerated(1, generatedPage.page_size, "");
       }
     } catch (e: any) {
-      toasterrormsg(e?.response?.data?.message ?? "Generate failed");
+      toasterrormsg(getErrMsg(e, "Generate failed"));
     }
   };
 
@@ -499,9 +530,17 @@ export default function ItemBarcodesPage() {
   const handleBulkGenerate = async () => {
     if (!canGenerate) { toasterrormsg("You don't have permission to generate barcodes."); return; }
     if (!selectedIds.size) { toasterrormsg("Select items first"); return; }
+    // company items filter (branch user ke liye)
+    const allowedIds = pending
+      .filter(v => selectedIds.has(v.variant_id) && canAssignItem(v.entry_type))
+      .map(v => v.variant_id);
+    if (allowedIds.length < selectedIds.size) {
+      toast.warning(`${selectedIds.size - allowedIds.length} company item(s) skipped — no permission`);
+    }
+    if (!allowedIds.length) return;
     setBulkLoading(true);
     try {
-      const res = await Post("pos/barcodes/bulk-generate/", { variant_ids: Array.from(selectedIds) }) as any;
+      const res = await Post("pos/barcodes/bulk-generate/", { variant_ids: allowedIds }) as any;
       const body = res?.data ?? res;
       if (body.success) {
         const next = new Map(generatedMap);
@@ -512,7 +551,7 @@ export default function ItemBarcodesPage() {
         fetchPending(pendingPage.current_page, pendingPage.page_size, debouncedPS);
         fetchGenerated(1, generatedPage.page_size, "");
       }
-    } catch { toasterrormsg("Bulk generate failed"); }
+    } catch (e: any) { toasterrormsg(getErrMsg(e, "Bulk generate failed")); }
     finally { setBulkLoading(false); }
   };
   // ── Update stock ───────────────────────────────────────────────────────────
@@ -527,13 +566,34 @@ export default function ItemBarcodesPage() {
         setPending(prev => prev.map(v => v.variant_id === variantId ? { ...v, current_stock: body.current_stock } : v));
         toastsuccessmsg("Stock updated");
       }
-    } catch { toasterrormsg("Stock update failed"); }
+    } catch (e: any) { toasterrormsg(getErrMsg(e, "Stock update failed")); }
     finally { setStockSaving(prev => { const s = new Set(prev); s.delete(variantId); return s; }); }
   };
 
-  // ── Update barcode (generated tab, role-restricted) ──────────────────────
+  // ── Manual barcode already use me hai ya nahi ──
+  const checkBarcode = async (variantId: number, value: string) => {
+    if (!value || value.length < 4) return;
+    setBarcodeChecking(prev => new Set(prev).add(variantId));
+    try {
+      const res = await Get("pos/barcodes/check/", { barcode: value, exclude_variant: variantId }) as any;
+      const body = res?.data ?? res;
+      if (body?.exists) toast.warning(`"${value}" already in use`);
+    } catch { /* ignore */ }
+    finally { setBarcodeChecking(prev => { const s = new Set(prev); s.delete(variantId); return s; }); }
+  };
+
+  // ── Camera scan helper ──
+  const scanInto = async (onValue: (v: string) => void) => {
+    try {
+      const v = await scanBarcodeWithCamera();
+      if (v) onValue(v);
+    } catch (e: any) {
+      if (!/cancel/i.test(String(e?.message || e))) toasterrormsg(e?.message || "Scan failed");
+    }
+  };
+
   const startEditBarcode = (v: GeneratedVariant) => {
-    if (!canEditBarcode(v.entry_type)) return;
+    if (!canEditBarcode(v)) return;
     setEditingVariantId(v.variant_id);
     setEditBarcodeValue(v.barcode);
   };
@@ -555,11 +615,12 @@ export default function ItemBarcodesPage() {
       const body = res?.data ?? res;
       if (body.success) {
         setGenerated(prev => prev.map(v => v.variant_id === variantId ? { ...v, barcode: body.new_barcode } : v));
-        toastsuccessmsg(`Barcode updated to: ${body.new_barcode}`);
+        if (body.updated === false) toast.info("Barcode unchanged");
+        else toastsuccessmsg(`Barcode updated to: ${body.new_barcode}`);
         cancelEditBarcode();
       }
     } catch (e: any) {
-      toasterrormsg(e?.response?.data?.message ?? "Failed to update barcode");
+      toasterrormsg(getErrMsg(e, "Failed to update barcode"));
     } finally {
       setUpdatingBarcode(false);
     }
@@ -698,6 +759,12 @@ export default function ItemBarcodesPage() {
                 placeholder={tab === "pending" ? "Search item, size, color…" : "Search item, barcode…"}
               />
             </div>
+            {isNativeApp() && tab === "generated" && (
+              <Button type="button" color="primary" isIcon className="size-9 rounded-md"
+                title="Scan barcode to search" onClick={() => scanInto(val => setGeneratedSearch(val))}>
+                <CameraIcon className="size-4" />
+              </Button>
+            )}
             {selectedIds.size > 0 && (
               <Badge color="info" variant="soft" className="text-xs">{selectedIds.size} selected</Badge>
             )}
@@ -738,6 +805,7 @@ export default function ItemBarcodesPage() {
                         </Th>
                         <Th className="bg-gray-200 dark:bg-dark-800 dark:text-dark-100 font-semibold text-gray-800 uppercase w-10">#</Th>
                         <Th className="bg-gray-200 dark:bg-dark-800 dark:text-dark-100 font-semibold text-gray-800 uppercase">Item Name</Th>
+                        <Th className="bg-gray-200 dark:bg-dark-800 dark:text-dark-100 font-semibold text-gray-800 uppercase">Type</Th>
                         <Th className="bg-gray-200 dark:bg-dark-800 dark:text-dark-100 font-semibold text-gray-800 uppercase">Variant</Th>
                         <Th className="bg-gray-200 dark:bg-dark-800 dark:text-dark-100 font-semibold text-gray-800 uppercase">MRP</Th>
                         <Th className="bg-gray-200 dark:bg-dark-800 dark:text-dark-100 font-semibold text-gray-800 uppercase">Stock</Th>
@@ -749,7 +817,7 @@ export default function ItemBarcodesPage() {
                     <TBody>
                       {pending.length === 0 ? (
                         <Tr>
-                          <Td colSpan={9} className="py-14 text-center text-gray-400 dark:text-dark-400">
+                          <Td colSpan={10} className="py-14 text-center text-gray-400 dark:text-dark-400">
                             <QrCodeIcon className="mx-auto mb-2 size-10 text-gray-200 dark:text-dark-600" />
                             {pendingPage.count === 0 ? "All items have barcodes!" : "No results"}
                           </Td>
@@ -771,6 +839,11 @@ export default function ItemBarcodesPage() {
                             </Td>
                             <Td className="bg-white dark:bg-dark-700 font-semibold text-gray-800 dark:text-dark-100 whitespace-nowrap">
                               {v.item_name}
+                            </Td>
+                            <Td className="bg-white dark:bg-dark-700">
+                              <Badge color={v.entry_type === "company" ? "info" : "success"} variant="soft" className="text-xs capitalize">
+                                {v.entry_type || "manual"}
+                              </Badge>
                             </Td>
                             <Td className="bg-white dark:bg-dark-700">
                               <div className="flex gap-1 flex-wrap">
@@ -798,10 +871,27 @@ export default function ItemBarcodesPage() {
                             </Td>
                             <Td className="bg-white dark:bg-dark-700">
                               {!gened ? (
-                                <Input type="text" placeholder="Manual (optional)"
-                                  value={manualVal} maxLength={50}
-                                  onChange={e => setManualInputs(prev => new Map(prev).set(v.variant_id, e.target.value.replace(/[^a-zA-Z0-9]/g, "")))}
-                                  classNames={{ input: "h-7 w-36 text-xs " }} />
+                                <div className="flex items-center gap-1.5">
+                                  <Input type="text" placeholder="Manual (optional)"
+                                    value={manualVal} maxLength={50}
+                                    disabled={!canAssignItem(v.entry_type)}
+                                    onChange={e => setManualInputs(prev => new Map(prev).set(v.variant_id, e.target.value.replace(/[^a-zA-Z0-9]/g, "")))}
+                                    onBlur={() => manualVal && checkBarcode(v.variant_id, manualVal)}
+                                    classNames={{ input: "h-7 w-36 text-xs " }} />
+                                  {isNativeApp() && canAssignItem(v.entry_type) && (
+                                    <button type="button" title="Scan with camera"
+                                      onClick={() => scanInto(val => {
+                                        setManualInputs(prev => new Map(prev).set(v.variant_id, val));
+                                        checkBarcode(v.variant_id, val);
+                                      })}
+                                      className="text-primary-600 hover:text-primary-800">
+                                      <CameraIcon className="size-4" />
+                                    </button>
+                                  )}
+                                  {barcodeChecking.has(v.variant_id) && (
+                                    <span className="size-3 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                                  )}
+                                </div>
                               ) : <span className="text-gray-300 dark:text-dark-600 text-xs">—</span>}
                             </Td>
                             <Td className="bg-white dark:bg-dark-700">
@@ -816,13 +906,13 @@ export default function ItemBarcodesPage() {
                             </Td>
                             <Td className="bg-white dark:bg-dark-700 text-center">
                               {!gened ? (
-                                canGenerate ? (
+                                canAssignItem(v.entry_type) ? (
                                   <Button color="primary" className="h-7 gap-1 px-3 text-xs mx-auto" onClick={() => handleGenerateSingle(v)}>
                                     <QrCodeIcon className="size-3.5" />
                                     {manualVal ? "Save" : "Auto"}
                                   </Button>
                                 ) : (
-                                  <span className="inline-flex items-center gap-1 text-xs text-gray-400 dark:text-dark-500" title="You don't have permission to generate barcodes">
+                                  <span className="inline-flex items-center gap-1 text-xs text-gray-400 dark:text-dark-500" title={(v.entry_type || "manual") !== "manual" ? "Company item — only superadmin / employee can add barcode" : "You don't have permission to generate barcodes"}>
                                     <LockClosedIcon className="size-3.5" /> —
                                   </span>
                                 )
@@ -992,6 +1082,13 @@ export default function ItemBarcodesPage() {
                                     placeholder="New barcode"
                                     classNames={{ input: "h-7 w-28 text-xs " }}
                                   />
+                                  {isNativeApp() && (
+                                    <button type="button" title="Scan with camera"
+                                      onClick={() => scanInto(val => setEditBarcodeValue(val.replace(/[^a-zA-Z0-9]/g, "")))}
+                                      className="text-primary-600 hover:text-primary-800">
+                                      <CameraIcon className="size-4" />
+                                    </button>
+                                  )}
                                   <Button isIcon variant="flat" className="size-7 rounded-full bg-success-100 hover:bg-success-200 dark:bg-success-900/20"
                                     disabled={updatingBarcode} onClick={() => handleUpdateBarcode(v.variant_id)}>
                                     {updatingBarcode ? <span className="size-3.5 animate-spin rounded-full border-2 border-success-600 border-t-transparent" /> : <CheckIcon className="size-3.5 text-success-600" />}
@@ -1001,13 +1098,13 @@ export default function ItemBarcodesPage() {
                                     <XMarkIcon className="size-3.5 text-error-600" />
                                   </Button>
                                 </div>
-                              ) : canEditBarcode(v.entry_type) ? (
+                              ) : canEditBarcode(v) ? (
                                 <Button isIcon variant="flat" className="size-7 rounded-full hover:bg-primary/10"
                                   title="Edit barcode" onClick={() => startEditBarcode(v)}>
                                   <PencilIcon className="size-3.5 text-primary-600" />
                                 </Button>
                               ) : (
-                                <span className="inline-flex" title="You don't have edit permission for this page">
+                                <span className="inline-flex" title={lockReason(v)}>
                                   <LockClosedIcon className="size-3.5 text-gray-400" />
                                 </span>
                               )}

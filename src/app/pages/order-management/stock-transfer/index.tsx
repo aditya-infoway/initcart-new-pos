@@ -1,4 +1,6 @@
-﻿// src/app/pages/order-management/stock-transfer/index.tsx
+﻿// src/app/pages/order-management/stock-transfer/index.tsx (theme)
+// Synced with without-theme StockTransfer.tsx: camera barcode scan, branch location check,
+// Print A4 invoice, hold confirm/refresh, totals row, barcode column, "Showing x–y of z" pagination, clear-all, double-submit guard
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
@@ -8,10 +10,10 @@ import {
   EyeIcon, MagnifyingGlassIcon, PlusIcon,
   TrashIcon, TruckIcon, XMarkIcon, BuildingStorefrontIcon,
   ArrowsRightLeftIcon, ReceiptPercentIcon,
-  PauseIcon, PlayIcon, ClockIcon,
+  PauseIcon, PlayIcon, ClockIcon, QrCodeIcon, CameraIcon, PrinterIcon,
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
-import { Fragment, useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { Fragment, useEffect, useMemo, useState, useRef } from "react";
 import { toast } from "sonner";
 
 import { Badge, Button, Input, Table, THead, TBody, Tr, Th, Td } from "@/components/ui";
@@ -20,6 +22,10 @@ import { DatePicker } from "@/components/shared/form/DatePicker";
 import { Combobox } from "@/components/shared/form/StyledCombobox";
 import { Get, Post, formatDateDDMMYYYY } from "@/ApiHelper";
 import { usePermission } from "@/hooks/usePermissions";
+import { useBranchLocationCheck } from "@/hooks/useBranchLocationCheck";
+import { isNativeApp, scanBarcodeWithCamera } from "@/utils/cameraBarcodeScanner";
+import { printInvoiceA4 } from "@/utils/printInvoiceA4";
+import { invoiceDataFromPayload } from "@/utils/invoiceFromPayload";
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 const safeNum = (v: any) => { if (v === null || v === undefined) return 0; const n = parseFloat(String(v)); return isNaN(n) ? 0 : n; };
@@ -90,6 +96,7 @@ interface TransferItemDetail {
 }
 interface TransferDetail extends TransferListItem {
   note: string | null; to_branch: number; items: TransferItemDetail[];
+  invoice?: any;
 }
 interface BranchOrderListItem {
   id: number; order_id: string; branch_name: string; status: string;
@@ -146,6 +153,29 @@ function flattenItems(items: ItemWithVariants[]) {
   const out: { item: ItemWithVariants; variant: VariantOption }[] = [];
   items.forEach(item => item.variants.forEach(v => out.push({ item, variant: v })));
   return out;
+}
+
+// ── Pagination footer (Showing x–y of z + Prev/Next) ──────────────────────
+function PaginationFooter({ page, pageSize, total, label, onChange }: {
+  page: number; pageSize: number; total: number; label: string; onChange: (p: number) => void;
+}) {
+  if (total <= 0) return null;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const from = Math.min((page - 1) * pageSize + 1, total);
+  const to = Math.min(page * pageSize, total);
+  const go = (p: number) => { onChange(Math.min(Math.max(1, p), totalPages)); window.scrollTo({ top: 0, behavior: "smooth" }); };
+  return (
+    <div className="flex flex-col items-center justify-between gap-3 border-t border-gray-200 bg-gray-50 px-5 py-3.5 sm:flex-row dark:border-dark-500 dark:bg-dark-800">
+      <p className="text-xs text-gray-500 dark:text-dark-300">
+        Showing <b>{from}</b>–<b>{to}</b> of <b>{total}</b> {label}
+      </p>
+      <div className="flex items-center gap-2">
+        <Button variant="outlined" className="h-7 px-3 text-xs" disabled={page <= 1} onClick={() => go(page - 1)}>← Prev</Button>
+        <span className="text-xs">Page <b>{page}</b> / {totalPages}</span>
+        <Button variant="outlined" className="h-7 px-3 text-xs" disabled={page >= totalPages} onClick={() => go(page + 1)}>Next →</Button>
+      </div>
+    </div>
+  );
 }
 
 // ── Branch Status Summary Table ───────────────────────────────────────────
@@ -328,8 +358,18 @@ function StockTransferBarcodeScanner({
     ref.current?.focus();
   };
 
+  const handleCameraScan = async () => {
+    try {
+      const v = await scanBarcodeWithCamera();
+      if (v) handleScan(v);
+    } catch (e: any) {
+      if (!/cancel/i.test(String(e?.message || e))) toast.error(e?.message || "Camera scan failed");
+    }
+  };
+
   return (
     <div className="flex items-center gap-2 px-3 py-2 bg-blue-50 rounded-lg border border-blue-200 dark:bg-blue-900/20 dark:border-blue-800">
+      <QrCodeIcon className="size-4 shrink-0 text-blue-500" />
       <input
         ref={ref}
         type="text"
@@ -350,7 +390,16 @@ function StockTransferBarcodeScanner({
           disabled={!barcodeValue.trim()}
           className="bg-blue-600 text-white px-3 py-1.5 rounded-md hover:bg-blue-700 transition flex items-center gap-1 text-xs disabled:opacity-50 flex-shrink-0"
         >
-          Scan
+          <QrCodeIcon className="size-3" /> Scan
+        </button>
+      )}
+      {isNativeApp() && (
+        <button
+          type="button"
+          onClick={handleCameraScan}
+          className="bg-emerald-600 text-white px-3 py-1.5 rounded-md hover:bg-emerald-700 transition flex items-center gap-1 text-xs flex-shrink-0"
+        >
+          <CameraIcon className="size-3" /> Camera
         </button>
       )}
     </div>
@@ -361,6 +410,7 @@ function StockTransferBarcodeScanner({
 function OrderTracking() {
   const [allOrders, setAllOrders] = useState<BranchOrderListItem[]>([]);
   const { canAdd, canDelete } = usePermission("/stockTransfer");
+  const { checkLocation } = useBranchLocationCheck();
   const [loading, setLoading] = useState(false);
   const [view, setView] = useState<"branches" | "list">("branches");
   const [branchFilter, setBranchFilter] = useState<{ branch_name: string; status: string } | null>(null);
@@ -443,7 +493,9 @@ function OrderTracking() {
   }
 
   async function processOrder() {
-    if (!selectedOrder) return;
+    if (!selectedOrder || processing) return;
+    const locationOk = await checkLocation();
+    if (!locationOk) return;
     setProcessing(true);
     try {
       const res: any = await Post(`pos/branch-orders/${selectedOrder.id}/process/`, {
@@ -492,7 +544,6 @@ function OrderTracking() {
     return allOrders.filter(o => o.branch_name === branchFilter.branch_name && (branchFilter.status === "" || o.status === branchFilter.status));
   }, [allOrders, branchFilter]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / PAGE_SIZE));
   const pagedOrders = filteredOrders.slice((listPage - 1) * PAGE_SIZE, listPage * PAGE_SIZE);
 
   if (!selectedOrder && view === "branches") {
@@ -585,16 +636,7 @@ function OrderTracking() {
               </Table>
             </div>
           )}
-          {filteredOrders.length > PAGE_SIZE && (
-            <div className="flex items-center justify-between border-t border-gray-200 bg-gray-50 px-5 py-3.5 dark:border-dark-500 dark:bg-dark-800">
-              <p className="text-xs text-gray-500">Total: <b>{filteredOrders.length}</b></p>
-              <div className="flex items-center gap-2">
-                <Button variant="outlined" className="h-7 px-3 text-xs" disabled={listPage <= 1} onClick={() => setListPage(p => Math.max(1, p - 1))}>← Prev</Button>
-                <span className="text-xs px-2">Page <b>{listPage}</b> / {totalPages}</span>
-                <Button variant="outlined" className="h-7 px-3 text-xs" disabled={listPage >= totalPages} onClick={() => setListPage(p => Math.min(totalPages, p + 1))}>Next →</Button>
-              </div>
-            </div>
-          )}
+          <PaginationFooter page={listPage} pageSize={PAGE_SIZE} total={filteredOrders.length} label="orders" onChange={setListPage} />
         </div>
       </div>
     );
@@ -802,6 +844,19 @@ function TransferDetailDrawer({ detail, onClose, onComplete, onCancel }: {
   onComplete: (id: number) => void; onCancel: (id: number) => void;
 }) {
   const items = detail?.items || [];
+
+  const handlePrintA4 = () => {
+    if (!detail?.invoice) { toast.error("Invoice data not available - backend update pending"); return; }
+    const ok = printInvoiceA4(
+      invoiceDataFromPayload(detail.invoice, {
+        title: "STOCK TRANSFER INVOICE",
+        buyerLabel: "Transfer To",
+        invoiceNoLabel: "Transfer No",
+        dateLabel: "Transfer Date",
+      })
+    );
+    if (!ok) toast.error("Popup blocked - please allow popups for this site");
+  };
   const getGross = (i: TransferItemDetail): number => safeNumber(i.quantity) * safeNumber(i.rate);
   const getDiscountPercent = (i: TransferItemDetail): number => safeNumber(i.discount_percent);
   const getDiscountAmount = (i: TransferItemDetail): number => {
@@ -852,6 +907,9 @@ function TransferDetailDrawer({ detail, onClose, onComplete, onCancel }: {
               {detail?.status && (
                 <Badge color={TRANSFER_STATUS_BADGE[detail.status] as any || "default"} variant="soft" className="text-xs capitalize">{detail.status}</Badge>
               )}
+              <Button variant="flat" className="h-8 gap-1.5 px-3 text-xs text-white hover:bg-white/10" onClick={handlePrintA4} title="Print A4 invoice">
+                <PrinterIcon className="size-4" /> Print A4
+              </Button>
               <Button onClick={onClose} variant="flat" isIcon className="size-8 rounded-full text-white hover:bg-white/10">
                 <XMarkIcon className="size-5" />
               </Button>
@@ -1212,8 +1270,10 @@ function NewTransferModal({
   const [saving, setSaving] = useState(false);
   const [holds, setHolds] = useState<HeldTransfer[]>([]);
   const [showHoldListModal, setShowHoldListModal] = useState(false);
+  const { checkLocation } = useBranchLocationCheck();
+  const savingRef = useRef(false);
 
-  useEffect(() => { setHolds(loadHolds()); }, []);
+  useEffect(() => { if (isOpen) setHolds(loadHolds()); }, [isOpen]);
   useEffect(() => {
     setDestBranchDetails(form.to_branch_id ? (branches.find(b => b.id === parseInt(form.to_branch_id)) || null) : null);
   }, [form.to_branch_id, branches]);
@@ -1373,7 +1433,7 @@ function NewTransferModal({
       note: form.note || "",
       items: form.items,
     };
-    const updated = [newHold, ...holds];
+    const updated = [newHold, ...loadHolds()];
     setHolds(updated); saveHolds(updated);
     setForm({ to_branch_id: "", transfer_date: new Date().toISOString().slice(0, 10), note: "", items: [] });
     toast.success("Transfer held successfully! Find it in Hold List.");
@@ -1382,14 +1442,15 @@ function NewTransferModal({
 
   const handleResumeHold = (hold: HeldTransfer) => {
     setForm({ to_branch_id: hold.to_branch_id, transfer_date: hold.transfer_date, note: hold.note || "", items: hold.items });
-    const updated = holds.filter(h => h.holdId !== hold.holdId);
+    const updated = loadHolds().filter(h => h.holdId !== hold.holdId);
     setHolds(updated); saveHolds(updated);
     setShowHoldListModal(false);
     toast.success("Held transfer resumed!");
   };
 
   const handleDeleteHold = (holdId: string) => {
-    const updated = holds.filter(h => h.holdId !== holdId);
+    if (!confirm("Delete this held transfer?")) return;
+    const updated = loadHolds().filter(h => h.holdId !== holdId);
     setHolds(updated); saveHolds(updated);
     toast.success("Hold removed");
   };
@@ -1401,9 +1462,13 @@ function NewTransferModal({
   };
 
   const createTransfer = async () => {
+    if (savingRef.current) return;
+    const locationOk = await checkLocation();
+    if (!locationOk) return;
+    if (form.items.some(r => Number(r.quantity) === 0)) { toast.error("Remove items with 0 qty"); return; }
     if (!form.items.length) { toast.error("Add at least one item"); return; }
     if (!form.to_branch_id) { toast.error("Select destination branch"); return; }
-    if (form.items.some(r => Number(r.quantity) === 0)) { toast.error("Remove items with 0 qty"); return; }
+    savingRef.current = true;
     setSaving(true);
     try {
       const res: any = await Post("pos/stock-transfers/", {
@@ -1424,7 +1489,7 @@ function NewTransferModal({
         onClose();
       } else { toast.error(body.message || "Error"); }
     } catch (e: any) { toast.error(e.response?.data?.message || "Error creating transfer"); }
-    finally { setSaving(false); }
+    finally { savingRef.current = false; setSaving(false); }
   };
 
   const totals = useMemo(() => ({
@@ -1575,14 +1640,14 @@ function NewTransferModal({
                       <Table hoverable className="w-full min-w-[800px] text-left">
                         <THead>
                           <Tr>
-                            {["#","Item","Variant","HSN","GST%","Stock","Qty","Disc%","Rate ₹","Amount ₹","Del"].map(h => (
+                            {["#","Item","Variant","Barcode","HSN","GST%","Stock","Qty","Disc%","Rate ₹","Amount ₹","Del"].map(h => (
                               <Th key={h} className="bg-primary/10 text-xs font-semibold text-primary-700 dark:bg-primary/20 dark:text-primary-300 whitespace-nowrap">{h}</Th>
                             ))}
                           </Tr>
                         </THead>
                         <TBody>
                           {form.items.length === 0 ? (
-                            <Tr><Td colSpan={11} className="py-12 text-center text-sm text-gray-400 dark:text-dark-400">
+                            <Tr><Td colSpan={12} className="py-12 text-center text-sm text-gray-400 dark:text-dark-400">
                               No items added yet
                             </Td></Tr>
                           ) : form.items.map((item, idx) => {
@@ -1594,6 +1659,7 @@ function NewTransferModal({
                                 <Td className="text-xs text-gray-400">{idx + 1}</Td>
                                 <Td className="font-semibold text-gray-800 dark:text-dark-100">{item.from_item_name}</Td>
                                 <Td className="text-center"><Badge color="info" variant="soft" className="text-xs">{item.from_variant_label}</Badge></Td>
+                                <Td className="text-center font-mono text-xs text-gray-400">{item.barcode || "—"}</Td>
                                 <Td className="text-center font-mono text-xs text-gray-500">{item.hsnCode || "—"}</Td>
                                 <Td className="text-center"><Badge color="warning" variant="soft" className="text-xs">{item.taxSlab || "0%"}</Badge></Td>
                                 <Td className="text-center"><Badge color={item.max_stock <= 5 ? "warning" : "success"} variant="soft" className="text-xs font-bold">{item.max_stock}</Badge></Td>
@@ -1623,6 +1689,15 @@ function NewTransferModal({
                               </Tr>
                             );
                           })}
+                          {form.items.length > 0 && (
+                            <Tr className="border-t-2 border-primary/20 dark:border-primary/30">
+                              <Td colSpan={7} className="bg-primary/5 text-right text-xs font-bold uppercase text-primary-700 dark:bg-primary/10 dark:text-primary-300">Totals:</Td>
+                              <Td className="bg-primary/5 text-center text-xs font-bold tabular-nums dark:bg-primary/10">{totals.qty}</Td>
+                              <Td className="bg-primary/5 dark:bg-primary/10" />
+                              <Td colSpan={2} className="bg-primary/5 text-right font-extrabold tabular-nums text-primary-600 dark:bg-primary/10 dark:text-primary-400">₹{totals.value.toFixed(2)}</Td>
+                              <Td className="bg-primary/5 dark:bg-primary/10" />
+                            </Tr>
+                          )}
                         </TBody>
                       </Table>
                     </div>
@@ -1641,6 +1716,10 @@ function NewTransferModal({
                   </p>
                   <Button variant="outlined" className="gap-1.5 px-4" onClick={onClose}>
                     <XMarkIcon className="size-4" /> Cancel
+                  </Button>
+                  <Button variant="outlined" className="gap-1.5 border-error-200 px-4 text-error-500 hover:bg-error-50"
+                    onClick={() => setForm(f => ({ ...f, items: [] }))} disabled={form.items.length === 0}>
+                    <TrashIcon className="size-4" /> Clear All
                   </Button>
                   <Button variant="outlined" className="gap-1.5 border-amber-300 px-4 text-amber-600 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-400"
                     onClick={handleHold}
@@ -1754,7 +1833,6 @@ export default function StockTransferPage() {
     return allTransfers.filter(t => t.to_branch_name === manualBranchFilter.branch_name && (manualBranchFilter.status === "" || t.status === manualBranchFilter.status));
   }, [allTransfers, manualBranchFilter]);
 
-  const manualTotalPages = Math.max(1, Math.ceil(manualFiltered.length / MANUAL_PAGE_SIZE));
   const manualPaged = manualFiltered.slice((manualListPage - 1) * MANUAL_PAGE_SIZE, manualListPage * MANUAL_PAGE_SIZE);
 
   async function completeTransfer(id: number) {
@@ -1913,16 +1991,7 @@ export default function StockTransferPage() {
                       </TBody>
                     </Table>
                   </div>
-                  {manualFiltered.length > MANUAL_PAGE_SIZE && (
-                    <div className="flex items-center justify-between border-t border-gray-200 bg-gray-50 px-5 py-3.5 dark:border-dark-500 dark:bg-dark-800">
-                      <p className="text-xs text-gray-500">Showing <b>{Math.min((manualListPage-1)*MANUAL_PAGE_SIZE+1, manualFiltered.length)}</b>–<b>{Math.min(manualListPage*MANUAL_PAGE_SIZE, manualFiltered.length)}</b> of <b>{manualFiltered.length}</b></p>
-                      <div className="flex items-center gap-2">
-                        <Button variant="outlined" className="h-7 px-3 text-xs" disabled={manualListPage<=1} onClick={()=>setManualListPage(p=>Math.max(1,p-1))}>← Prev</Button>
-                        <span className="text-xs">Page <b>{manualListPage}</b> / {manualTotalPages}</span>
-                        <Button variant="outlined" className="h-7 px-3 text-xs" disabled={manualListPage>=manualTotalPages} onClick={()=>setManualListPage(p=>Math.min(manualTotalPages,p+1))}>Next →</Button>
-                      </div>
-                    </div>
-                  )}
+                  <PaginationFooter page={manualListPage} pageSize={MANUAL_PAGE_SIZE} total={manualFiltered.length} label="transfers" onChange={setManualListPage} />
                 </div>
               </div>
             )}

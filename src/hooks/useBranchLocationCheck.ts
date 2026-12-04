@@ -1,55 +1,45 @@
 // src/hooks/useBranchLocationCheck.ts
-
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import Swal from "sweetalert2";
-import { Get } from "@/ApiHelper";
+import { toast } from "sonner";
+
+import { safeGet, toasterrormsg } from "@/ApiHelper";
+
+const PROFILE_ROUTE = "/profile";
+
+// ApiHelper keeps the logged-in user's role in localStorage
+const getUserRole = () =>
+  (localStorage.getItem("role") || "").replace(/"/g, "").trim().toLowerCase();
 
 export const useBranchLocationCheck = () => {
   const [isLoading, setIsLoading] = useState(false);
   const navigate = useNavigate();
 
   const checkLocation = async (): Promise<boolean> => {
+    // Only superadmin needs this check
+    if (getUserRole() !== "superadmin") return true;
+
+    setIsLoading(true);
     try {
-      // ── Role naye theme ke pattern se: seedha localStorage se ──
-      const userRole = localStorage.getItem("role") || "";
-
-      // ── Sirf superadmin ke liye check karo ──
-      if (userRole !== "superadmin") {
-        return true; // Non-superadmin users ko check nahi karna
+      const response = await safeGet<any>("pos/auth/me/");
+      if (!response?.success) {
+        toasterrormsg("Could not verify branch location.");
+        return false;
       }
 
-      setIsLoading(true);
-      const response = await Get("pos/auth/me/") as any;
-      const body = response?.data ?? response;
-
-      if (body?.success) {
-        const branch = body.data;
-        const city = branch?.city?.trim();
-        const state = branch?.state?.trim();
-        const country = branch?.country?.trim();
-
-        if (!city || !state || !country) {
-          await Swal.fire({
-            icon: "warning",
-            title: "Location Incomplete!",
-            html: "Please add <b>City</b>, <b>State</b>, and <b>Country</b> in your <b>Profile</b> first.",
-            confirmButtonText: "Go to Profile",
-            confirmButtonColor: "#2563eb",
-            cancelButtonText: "Cancel",
-            showCancelButton: true,
-          }).then((result) => {
-            if (result.isConfirmed) {
-              navigate("/profile");
-            }
-          });
-          return false;
-        }
-        return true;
+      const { city, state, country } = response.data ?? {};
+      if (!city?.trim() || !state?.trim() || !country?.trim()) {
+        toast.warning("Location Incomplete!", {
+          description: "Please add City, State, and Country in your Profile first.",
+          action: { label: "Go to Profile", onClick: () => navigate(PROFILE_ROUTE) },
+          duration: 10000,
+        });
+        return false;
       }
-      return false;
+      return true;
     } catch (error) {
       console.error("Location check error:", error);
+      toasterrormsg("Could not verify branch location.");
       return false;
     } finally {
       setIsLoading(false);

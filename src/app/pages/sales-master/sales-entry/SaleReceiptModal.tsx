@@ -1,3 +1,4 @@
+// src/app/pages/sales-master/sales-entry/SaleReceiptModal.tsx
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
@@ -5,7 +6,9 @@ import { PrinterIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { Fragment, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui";
-import { Get } from "@/ApiHelper";
+import { Get, toasterrormsg } from "@/ApiHelper";
+import { printInvoiceA4 } from "@/utils/printInvoiceA4";
+import { buildInvoiceData, fetchBranchGst, fetchPartyGst } from "./invoice";
 
 interface Props {
   saleId: number | null;
@@ -17,24 +20,58 @@ export function SaleReceiptModal({ saleId, open, onClose }: Props) {
   const [saleData, setSaleData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
 
+  const [branchGst, setBranchGst] = useState("");
+  const [partyGst, setPartyGst] = useState("");
+
   useEffect(() => {
     if (!open || !saleId) return;
+    let cancelled = false;
+    setSaleData(null);
+    setBranchGst("");
+    setPartyGst("");
     setLoading(true);
-    Get(`pos/sale-receipt/${saleId}`)
-      .then((res: any) => setSaleData(res?.data ?? res))
-      .catch(console.error)
-      .finally(() => setLoading(false));
+
+    (async () => {
+      try {
+        const res: any = await Get(`pos/sale-receipt/${saleId}/`);
+        const receipt = res?.data ?? res;
+        const [own, party] = await Promise.all([
+          receipt?.branch_details?.gst_number || fetchBranchGst(),
+          fetchPartyGst(receipt),
+        ]);
+        if (cancelled) return;
+        setBranchGst(own);
+        setPartyGst(party);
+        setSaleData(receipt);
+      } catch (err) {
+        console.error("Failed to fetch receipt:", err);
+        if (!cancelled) toasterrormsg("Failed to load receipt.");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => { cancelled = true; };
   }, [open, saleId]);
+
+  const handlePrintA4 = () => {
+    if (!saleData) return;
+    const ok = printInvoiceA4(buildInvoiceData(saleData, branchGst, partyGst));
+    if (!ok) toasterrormsg("Popup blocked - please allow popups for this site.");
+  };
 
   const handlePrint = () => {
     const printContents = document.getElementById("sale-receipt-print")?.innerHTML;
     if (!printContents) return;
-    const win = window.open("", "_blank");  
-    if (!win) return;
+    const win = window.open("", "_blank");
+    if (!win) {
+      toasterrormsg("Popup blocked - please allow popups for this site.");
+      return;
+    }
     win.document.write(`
       <html><head><title>Receipt</title>
       <style>
-        @page { margin: 0; }
+        @page { size: 80mm auto; margin: 2mm; }
         body { margin: 0; padding: 0; display: flex; justify-content: center; font-family: Arial, sans-serif; }
         .receipt-container { width: 80mm; padding: 6px; font-size: 11px; }
         table { width: 100%; border-collapse: collapse; }
@@ -102,6 +139,7 @@ export function SaleReceiptModal({ saleId, open, onClose }: Props) {
                     <div className="mb-4 text-center">
                       <h2 className="text-xl font-bold">{saleData.branch_name ?? "Branch Name"}</h2>
                       <p className="text-sm text-gray-500">{saleData.address ?? ""}</p>
+                      {branchGst && <p className="text-sm">GST No: {branchGst}</p>}
                       <hr className="my-3 border-dashed border-gray-300" />
                     </div>
                     <div className="space-y-1 text-sm">
@@ -109,6 +147,7 @@ export function SaleReceiptModal({ saleId, open, onClose }: Props) {
                       <p><strong>Customer:</strong> {saleData.customer_name ?? "—"} &nbsp; <strong>Time:</strong> {saleData.time ?? "—"}</p>
                       <p><strong>Mobile:</strong> {saleData.mobile ?? "—"}</p>
                       <p><strong>Payment Mode:</strong> {saleData.payment_mode ?? "—"}</p>
+                      <p><strong>Party GST Number:</strong> {partyGst || "—"}</p>
                     </div>
                     <hr className="my-3 border-dashed border-gray-300" />
                     <table className="w-full border-collapse border text-sm">
@@ -165,6 +204,9 @@ export function SaleReceiptModal({ saleId, open, onClose }: Props) {
             <Button variant="outlined" onClick={onClose}>Close</Button>
             <Button color="primary" className="gap-2" onClick={handlePrint} disabled={!saleData}>
               <PrinterIcon className="size-4" /> Print
+            </Button>
+            <Button color="info" className="gap-2" onClick={handlePrintA4} disabled={!saleData}>
+              <PrinterIcon className="size-4" /> Print A4
             </Button>
           </div>
         </TransitionChild>
