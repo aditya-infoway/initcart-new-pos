@@ -1,4 +1,4 @@
-// src/app/pages/settings/SettingsPage.tsx
+// src/app/pages/settings/SettingsPage.tsx(theme)
 import {
   Cog6ToothIcon,
   CurrencyDollarIcon,
@@ -11,12 +11,20 @@ import {
   MagnifyingGlassIcon,
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useMemo, useState } from "react";
 
 import { Page } from "@/components/shared/Page";
 import { Button, Input } from "@/components/ui";
 import { Get, Post, Patch, toastsuccessmsg, toasterrormsg } from "@/ApiHelper";
 import { usePermission } from "@/hooks/usePermissions";
+import InvoiceBankTermsForm, {
+  EMPTY_INVOICE_FORM,
+  invoiceFormFromData,
+  invoiceFormToPayload,
+  validateInvoiceForm,
+  type InvoiceFormValues,
+  type InvoicePrefix,
+} from "./InvoiceBankTermsForm";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 interface Branch {
@@ -121,6 +129,30 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [settingExists, setSettingExists] = useState(false);
 
+  // ── Invoice (A4) bank details + terms ──
+  const canManageInternalInvoice = useMemo(() => {
+    const r = localStorage.getItem("role");
+    return r === "superadmin" || r === "employee";
+  }, []);
+  const [salesInvoice, setSalesInvoice] = useState<InvoiceFormValues>(EMPTY_INVOICE_FORM);
+  const [stInvoice, setStInvoice] = useState<InvoiceFormValues>(EMPTY_INVOICE_FORM);
+  const [b2bInvoice, setB2bInvoice] = useState<InvoiceFormValues>(EMPTY_INVOICE_FORM);
+  const [salesSaving, setSalesSaving] = useState(false);
+  const [stSaving, setStSaving] = useState(false);
+  const [b2bSaving, setB2bSaving] = useState(false);
+
+  // ── Branch dropdown: bahar click par band ──
+  const branchDropdownRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (branchDropdownRef.current && !branchDropdownRef.current.contains(e.target as Node)) {
+        setBranchDropdownOpen(false);
+      }
+    };
+    document.addEventListener("click", handleClickOutside);
+    return () => document.removeEventListener("click", handleClickOutside);
+  }, []);
+
   // ── Fetch settings ─────────────────────────────────────────────────────
   const fetchSettings = useCallback(async () => {
     try {
@@ -140,6 +172,9 @@ export default function SettingsPage() {
         contra: String(data?.contra ?? ""),
         JE:     String(data?.JE ?? ""),
       });
+      setSalesInvoice(invoiceFormFromData(data, "sales"));
+      setStInvoice(invoiceFormFromData(data, "stock_transfer"));
+      setB2bInvoice(invoiceFormFromData(data, "b2b"));
       setSettingExists(true);
     } catch {
       setSettingExists(false);
@@ -332,6 +367,36 @@ export default function SettingsPage() {
   };
 
   // ── Filtered branches for search ───────────────────────────────────────
+  // ── Save invoice bank details + terms (sales / stock transfer / b2b) ──
+  const saveInvoice = async (prefix: InvoicePrefix) => {
+    const values = prefix === "sales" ? salesInvoice : prefix === "stock_transfer" ? stInvoice : b2bInvoice;
+    const setBusy = prefix === "sales" ? setSalesSaving : prefix === "stock_transfer" ? setStSaving : setB2bSaving;
+    const label = prefix === "sales" ? "Sales" : prefix === "stock_transfer" ? "Stock transfer" : "B2B sales";
+
+    const validationError = validateInvoiceForm(values);
+    if (validationError) { toasterrormsg(validationError); return; }
+
+    setBusy(true);
+    try {
+      const payload = invoiceFormToPayload(values, prefix);
+      if (settingExists) {
+        await Patch("pos/settings-update/", payload);
+      } else {
+        await Post("pos/settings/", payload);
+        setSettingExists(true);
+      }
+      toastsuccessmsg(`${label} invoice bank details & terms saved`);
+    } catch (e: any) {
+      const data = e?.response?.data;
+      const firstFieldError = data && typeof data === "object"
+        ? Object.values(data).flat().find((v) => typeof v === "string")
+        : null;
+      toasterrormsg((firstFieldError as string) || data?.detail || "Failed to save invoice details");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const filteredBranches = useMemo(() => {
     if (!branchSearch.trim()) return allBranches;
     const term = branchSearch.toLowerCase();
@@ -472,7 +537,7 @@ export default function SettingsPage() {
 
               {/* Branch dropdown — only when "branch" mode */}
               {billDisplayMode === "branch" && (
-                <div className="relative w-full max-w-md">
+                <div ref={branchDropdownRef} className="relative w-full max-w-md">
                   {/* Trigger button */}
                   <button
                     type="button"
@@ -578,6 +643,45 @@ export default function SettingsPage() {
               )}
             </div>
           </div>
+        )}
+
+        {/* ── Sales Invoice (A4): Bank details + Terms ─────────────── */}
+        <div className="px-(--margin-x) mt-4">
+          <InvoiceBankTermsForm
+            title="Sales Invoice (A4) — Bank Details & Terms"
+            values={salesInvoice}
+            onChange={setSalesInvoice}
+            onSave={() => saveInvoice("sales")}
+            saving={salesSaving}
+          />
+        </div>
+
+        {/* ── Stock Transfer + B2B Invoice (A4): superadmin / employee only ── */}
+        {canManageInternalInvoice && (
+          <>
+            <div className="px-(--margin-x) mt-4">
+              <InvoiceBankTermsForm
+                title="Stock Transfer Invoice (A4) — Bank Details & Terms"
+                description="Ye details stock transfer ke A4 invoice me dikhengi. Khali chhodoge to wo section nahi aayega."
+                values={stInvoice}
+                onChange={setStInvoice}
+                onSave={() => saveInvoice("stock_transfer")}
+                saving={stSaving}
+                buttonColor="info"
+              />
+            </div>
+            <div className="px-(--margin-x) mt-4">
+              <InvoiceBankTermsForm
+                title="B2B Sales Invoice (A4) — Bank Details & Terms"
+                description="Ye details B2B sales ke A4 invoice me dikhengi. Khali chhodoge to wo section nahi aayega."
+                values={b2bInvoice}
+                onChange={setB2bInvoice}
+                onSave={() => saveInvoice("b2b")}
+                saving={b2bSaving}
+                buttonColor="success"
+              />
+            </div>
+          </>
         )}
 
         {/* ── Prefix Settings ──────────────────────────────────────── */}

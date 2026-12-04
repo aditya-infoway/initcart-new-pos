@@ -1,4 +1,4 @@
-// src/app/pages/master/items/ItemsListPage.tsx
+// src/app/pages/master/items/index.tsx(theme)
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
@@ -11,7 +11,7 @@ import {
 import {
   ArrowPathIcon, CubeIcon, EyeIcon, PencilSquareIcon,
   MagnifyingGlassIcon, PlusIcon, TrashIcon, XMarkIcon, HomeIcon, BuildingOfficeIcon, UserIcon,
-  ClockIcon, CurrencyRupeeIcon,
+  ClockIcon, CurrencyRupeeIcon, CameraIcon, QrCodeIcon,
 } from "@heroicons/react/24/outline";
 import clsx from "clsx";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -26,6 +26,7 @@ import { fuzzyFilter } from "@/utils/react-table/fuzzyFilter";
 import { Highlight } from "@/components/shared/Highlight";
 import { ensureString } from "@/utils/ensureString";
 import { usePermission } from "@/hooks/usePermissions";
+import { isNativeApp, scanBarcodeWithCamera } from "@/utils/cameraBarcodeScanner";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 interface ItemRow {
@@ -248,7 +249,7 @@ function VariantsDrawer({
       .finally(() => setLoading(false));
   }, [isOpen, itemId]);
 
-  const COLS = [...branchFields, "purchasePrice", "salesPrice", "mrp", "barcode", "current_stock", "netValue"];
+  const COLS = [...branchFields, "purchasePrice", "salesPrice", "mrp", "barcode", "location", "current_stock", "netValue"];
 
   // ✅ Build a readable label for each variant from its dynamic fields
   const buildVariantLabel = (v: any, idx: number): string => {
@@ -401,7 +402,11 @@ export default function ItemsListPage() {
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [activeTab, setActiveTab]       = useState("all");
   const [page, setPage]                 = useState(1);
-  const [pageSize]                      = useState(15);
+  const [pageSize, setPageSize]         = useState(15);
+  const reqIdRef                        = useRef(0);
+  const barcodeRef                      = useRef<HTMLInputElement>(null);
+  const refocusBarcodeRef               = useRef(false);
+  const [initialLoaded, setInitialLoaded] = useState(false);
   const [total, setTotal]               = useState(0);
 
   // filter state — Combobox objects
@@ -411,6 +416,9 @@ export default function ItemsListPage() {
   const [filterCat, setFilterCat]       = useState<{id:string;label:string} | null>(null);
   const [filterBrand, setFilterBrand]   = useState<{id:string;label:string} | null>(null);
   const [filterGroup, setFilterGroup]   = useState<{id:string;label:string} | null>(null);
+
+  const [barcodeInput, setBarcodeInput]     = useState("");
+  const [appliedBarcode, setAppliedBarcode] = useState("");
 
   // variants drawer
   const [variantItem, setVariantItem]   = useState<ItemRow | null>(null);
@@ -447,25 +455,51 @@ export default function ItemsListPage() {
   }, []);
 
   const fetchRows = useCallback(async (p = 1) => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     try {
-      const params: any = { page: p, page_size: pageSize, tab: activeTab };
+      const params: any = { page: p, page_size: pageSize, tab: activeTab, lite: 1 };
       if (debouncedFilter) params.search = debouncedFilter;
       if (filterCat?.id)   params.category = filterCat.id;
       if (filterBrand?.id) params.brand    = filterBrand.id;
       if (filterGroup?.id) params.group    = filterGroup.id;
+      if (appliedBarcode)  params.barcode  = appliedBarcode;
 
       const res  = await Get("pos/items/", params) as any;
+      if (reqId !== reqIdRef.current) return; // purana (late aaya) response ignore
       const body = res?.data ?? res;
       const items: any[] = body?.results?.items ?? body?.items ?? (Array.isArray(body?.results) ? body.results : []);
       setRows(items.map(mapRow));
       setTotal(body?.count ?? items.length);
       setPage(p);
-    } catch { toasterrormsg("Failed to fetch items."); }
-    finally  { setLoading(false); }
-  }, [pageSize, activeTab, debouncedFilter, filterCat, filterBrand, filterGroup]);
+    } catch {
+      if (reqId !== reqIdRef.current) return;
+      toasterrormsg("Failed to fetch items.");
+    } finally {
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+        setInitialLoaded(true);
+        // barcode search ke baad cursor wapas barcode input me, taki agla scan seedha ho
+        if (refocusBarcodeRef.current) {
+          refocusBarcodeRef.current = false;
+          if (!isNativeApp()) {
+            setTimeout(() => {
+              barcodeRef.current?.focus();
+              barcodeRef.current?.select();
+            }, 50);
+          }
+        }
+      }
+    }
+  }, [pageSize, activeTab, debouncedFilter, filterCat, filterBrand, filterGroup, appliedBarcode]);
 
-  useEffect(() => { fetchRows(1); }, [activeTab, debouncedFilter, filterCat, filterBrand, filterGroup]);
+  useEffect(() => { fetchRows(1); }, [activeTab, debouncedFilter, filterCat, filterBrand, filterGroup, appliedBarcode, pageSize]);
+
+  // page pehli baar load hote hi barcode input me cursor (scanner ready)
+  useEffect(() => {
+    if (initialLoaded && !isNativeApp()) barcodeRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialLoaded]);
 
   const handleDelete = async (item: ItemRow) => {
     if (!confirm(`Delete "${item.itemName}"?`)) return;
@@ -479,7 +513,60 @@ export default function ItemsListPage() {
   };
 
   const canEditDelete = (item: ItemRow) => isSuperAdmin || !item.createdBySuperadmin;
-  const hasFilter = !!(filterCat?.id || filterBrand?.id || filterGroup?.id);
+
+  const cleanBarcode = (v: string) => v.replace(/[^a-zA-Z0-9]/g, "");
+
+  // Scanner barcode type karke Enter bhejta hai; manual me user Enter dabata hai. Dono ka flow same.
+  const handleBarcodeKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const value = cleanBarcode(e.currentTarget.value);
+    setBarcodeInput(value);
+    if (value !== appliedBarcode) {
+      refocusBarcodeRef.current = true;
+      setAppliedBarcode(value);
+    }
+    e.currentTarget.select(); // agla scan purane ko replace kare
+  };
+
+  const handleBarcodeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const v = e.target.value;
+    setBarcodeInput(v);
+    if (v === "" && appliedBarcode !== "") {
+      refocusBarcodeRef.current = true;
+      setAppliedBarcode("");
+    }
+  };
+
+  const handleClearBarcode = () => {
+    setBarcodeInput("");
+    if (appliedBarcode !== "") setAppliedBarcode("");
+    barcodeRef.current?.focus();
+  };
+
+  // Scanner-friendly: Enter na bhi aaye to ~0.4s baad barcode khud apply ho jata hai
+  useEffect(() => {
+    const cleaned = cleanBarcode(barcodeInput);
+    if (cleaned.length < 3 || cleaned === appliedBarcode) return;
+    const t = setTimeout(() => {
+      refocusBarcodeRef.current = true;
+      setAppliedBarcode(cleaned);
+    }, 400);
+    return () => clearTimeout(t);
+  }, [barcodeInput, appliedBarcode]);
+
+  const handleCameraScan = async () => {
+    try {
+      const v = await scanBarcodeWithCamera();
+      if (!v) { toasterrormsg("No barcode detected."); return; }
+      setBarcodeInput(v);
+      setAppliedBarcode(v);
+    } catch (e: any) {
+      if (!/cancel/i.test(String(e?.message || e))) toasterrormsg(e?.message || "Camera scan failed.");
+    }
+  };
+
+  const hasFilter = !!(filterCat?.id || filterBrand?.id || filterGroup?.id || appliedBarcode);
 
   // ✅ Open price history modal
   const handleViewPriceHistory = (variantId: number, label: string) => {
@@ -522,6 +609,10 @@ export default function ItemsListPage() {
     },
     {
       id: "subCategory", accessorKey: "subCategory", header: "Sub Category",
+      cell: ({ getValue }: CellContext<ItemRow, unknown>) => <span className="text-gray-500 dark:text-dark-300">{String(getValue() ?? "") || "—"}</span>,
+    },
+    {
+      id: "subsubCategory", accessorKey: "subsubCategory", header: "Sub Sub Category",
       cell: ({ getValue }: CellContext<ItemRow, unknown>) => <span className="text-gray-500 dark:text-dark-300">{String(getValue() ?? "") || "—"}</span>,
     },
     {
@@ -617,7 +708,8 @@ export default function ItemsListPage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outlined" className="h-9 gap-2 rounded-md px-3 text-sm" onClick={() => fetchRows(1)} disabled={loading}>
+                        <Button variant="outlined" className="h-9 gap-2 rounded-md px-3 text-sm"
+              onClick={() => { fetchRows(page); toastsuccessmsg("Data refreshed"); }} disabled={loading}>
               <ArrowPathIcon className={clsx("size-4", loading && "animate-spin")} /><span>Refresh</span>
             </Button>
             {canAdd && (
@@ -675,6 +767,32 @@ export default function ItemsListPage() {
               classNames={{ input: "h-9 text-sm focus:ring-3 ring-primary-500/50" }}
               placeholder="Search by item name, HSN, brand, category…" />
           </div>
+          <div className="flex items-center gap-2">
+            <div className="relative w-48">
+              <Input
+                ref={barcodeRef}
+                value={barcodeInput}
+                autoComplete="off"
+                onChange={handleBarcodeChange}
+                onKeyDown={handleBarcodeKeyDown}
+                prefix={<QrCodeIcon className="size-4" />}
+                classNames={{ input: "h-9 pr-8 text-sm focus:ring-3 ring-primary-500/50" }}
+                placeholder="Scan / enter barcode"
+              />
+              {barcodeInput && (
+                <button type="button" onClick={handleClearBarcode} title="Clear barcode"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600">
+                  <XMarkIcon className="size-4" />
+                </button>
+              )}
+            </div>
+            {isNativeApp() && (
+              <Button type="button" color="primary" isIcon className="size-9 rounded-md"
+                title="Scan with camera" onClick={handleCameraScan}>
+                <CameraIcon className="size-4" />
+              </Button>
+            )}
+          </div>
           <div className="w-44">
             <Combobox data={catOpts} displayField="label" searchFields={["label"]}
               value={filterCat ?? catOpts[0] ?? null}
@@ -693,10 +811,10 @@ export default function ItemsListPage() {
               onChange={(v: any) => setFilterGroup(v?.id ? v : null)}
               placeholder="All Groups" />
           </div>
-          {(hasFilter || globalFilter) && (
+          {(hasFilter || globalFilter || barcodeInput) && (
             <Button variant="outlined"
               className="h-9 gap-1.5 rounded-md px-3 text-xs text-error-600 border-error-300 hover:bg-error-50 dark:border-error-700 dark:hover:bg-error-900/20"
-              onClick={() => { setGlobalFilter(""); setFilterCat(null); setFilterBrand(null); setFilterGroup(null); }}>
+              onClick={() => { setGlobalFilter(""); setFilterCat(null); setFilterBrand(null); setFilterGroup(null); setBarcodeInput(""); setAppliedBarcode(""); }}>
               <XMarkIcon className="size-3.5" /> Clear
             </Button>
           )}
@@ -704,14 +822,23 @@ export default function ItemsListPage() {
 
         {/* Table */}
         <MasterTable table={table} columnCount={columns.length} hidePagination={true}
-          emptyMessage={loading ? "Loading items…" : "No items found."} />
+          emptyMessage={loading ? "Loading items…" : appliedBarcode ? `No item found for barcode "${appliedBarcode}"` : "No items found."} />
 
         {/* Server-side pagination footer */}
-        {total > pageSize && (
+        {total > 0 && (
           <div className="px-(--margin-x) mt-3 flex flex-wrap items-center justify-between gap-3">
-            <span className="text-sm text-gray-500 dark:text-dark-300">
-              Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, total)} of {total}
-            </span>
+            <div className="flex items-center gap-3 text-sm text-gray-500 dark:text-dark-300">
+              <span>
+                Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, total)} of {total}
+              </span>
+              <select
+                value={pageSize}
+                onChange={e => setPageSize(Number(e.target.value))}
+                className="rounded-md border border-gray-300 bg-white px-2 py-1 text-sm dark:border-dark-500 dark:bg-dark-800 dark:text-dark-100"
+              >
+                {[10, 15, 25, 50].map(s => <option key={s} value={s}>{s} / page</option>)}
+              </select>
+            </div>
             <div className="flex gap-2">
               <Button variant="outlined" className="h-8 px-3 text-xs" disabled={page <= 1} onClick={() => fetchRows(page - 1)}>Prev</Button>
               {Array.from({ length: Math.min(5, Math.ceil(total / pageSize)) }, (_, i) => {

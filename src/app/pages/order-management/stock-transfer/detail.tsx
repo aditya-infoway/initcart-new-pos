@@ -1,4 +1,4 @@
-// src/app/pages/order-management/stock-transfer/detail.tsx
+// src/app/pages/order-management/stock-transfer/detail.tsx(theme)
 import { useEffect } from "react";
 import { useNavigate } from "react-router";
 

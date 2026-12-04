@@ -1,4 +1,4 @@
-// src/app/pages/purchase-master/index.tsx
+// src/app/pages/purchase-master/index.tsx(theme)
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";

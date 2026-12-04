@@ -1,10 +1,17 @@
-// src/app/pages/purchase-master/new.tsx
+// src/app/pages/purchase-master/new.tsx(theme)
+// ADDED from non-theme PurchaseEntry:
+//  - Item modal: server-side search (limit 50) + local instant filter + cache + "Load more" (no more loading ALL items)
+//  - Barcode scanner: server exact barcode lookup + camera scan + auto focus (barcode box / qty) after scan
+//  - Branch-type based variant columns in modal
+//  - Editable HSN, unit validation, account balance check (account-check) before save
+//  - extractErrorMessage + network error handling, tax account names in Payment Summary
+//  - Modal refreshes after barcode save, Cancel button route fixed
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
 import {
   ArrowLeftIcon, BanknotesIcon, BuildingLibraryIcon,
-  CalendarDaysIcon, CheckCircleIcon, CubeIcon,
+  CalendarDaysIcon, CameraIcon, CheckCircleIcon, CubeIcon,
   DocumentTextIcon, MagnifyingGlassIcon,
   PlusIcon, QrCodeIcon, TrashIcon, TruckIcon, XMarkIcon,
 } from "@heroicons/react/24/outline";
@@ -12,21 +19,53 @@ import clsx from "clsx";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { Controller, useForm } from "react-hook-form";
-import { toast } from "sonner"; // ✅ Standard theme toast import
+import { toast } from "sonner";
 
 import { Page } from "@/components/shared/Page";
 import { Badge, Button, Input } from "@/components/ui";
 import { Listbox } from "@/components/shared/form/StyledListbox";
 import { DatePicker } from "@/components/shared/form/DatePicker";
-import { Get, Post, Put } from "@/ApiHelper"; // ✅ Removed toasterrormsg/toastsuccessmsg
+import { Get, Post, Put } from "@/ApiHelper";
 import { useBranchLocationCheck } from "@/hooks/useBranchLocationCheck";
 import { useAuthContext } from "@/app/contexts/auth/context";
 import { usePermission } from "@/hooks/usePermissions";
+import { useTaxAccounts } from "@/hooks/useTaxAccounts";
+import { isNativeApp, scanBarcodeWithCamera } from "@/utils/cameraBarcodeScanner";
+
+const MODAL_LIMIT = 50;
+const SEARCH_DEBOUNCE_MS = 120;
+
+const VARIANT_BY_BRANCH: Record<string, string[]> = {
+  fashion: ["size", "color"],
+  electronics: ["size", "color", "srno", "warrantydate"],
+  mart: ["size"],
+};
+const VARIANT_LABELS: Record<string, string> = {
+  size: "Size", color: "Color", srno: "Sr No", warrantydate: "Warranty",
+};
 
 const round2 = (val: any): number => {
   const n = Number(val);
   if (isNaN(n)) return 0;
   return Math.round((n + Number.EPSILON) * 100) / 100;
+};
+
+// Backend se aane wala koi bhi error shape ho, usme se readable message nikalta hai
+const extractErrorMessage = (data: any): string => {
+  if (!data) return "Something went wrong. Please try again.";
+  if (typeof data === "string") return data;
+  if (Array.isArray(data) && data.length > 0) return String(data[0]);
+  if (data.non_field_errors?.length) return String(data.non_field_errors[0]);
+  if (data.detail) return String(data.detail);
+  if (data.error) return String(data.error);
+  if (data.alert_message) return String(data.alert_message);
+  const firstKey = Object.keys(data)[0];
+  if (firstKey) {
+    const val = data[firstKey];
+    if (Array.isArray(val) && val.length > 0) return `${firstKey}: ${val[0]}`;
+    if (typeof val === "string") return `${firstKey}: ${val}`;
+  }
+  return "Something went wrong. Please try again.";
 };
 
 type Terms = "Credit" | "Cash" | "Bank";
@@ -82,6 +121,7 @@ interface FormValues {
   freightCharge: string;
   otherExpense: string;
   roundAmount: string;
+  curHsn: string;
   curQty: string;
   curAltQty: string;
   curPrice: string;
@@ -123,7 +163,7 @@ function ReadField({ label, value }: { label: string; value: string }) {
   );
 }
 
-// ── Barcode scanner bar ───────────────────────────────────────────────────
+// ── Barcode scanner bar (server exact lookup + camera) ────────────────────
 function BarcodeScannerBar({
   disabled, onItemFound,
 }: {
@@ -150,15 +190,14 @@ function BarcodeScannerBar({
     }
     setScanning(true);
     try {
-      const res: any = await Get("pos/purchse-item-search/", { query: code });
+      const res: any = await Get("pos/purchse-item-search/", { barcode: code });
       const body = res?.data ?? res;
-      const rows: any[] = Array.isArray(body) ? body : (body?.results ?? []);
-      const match = rows.find((r: any) => String(r.barcode ?? "").toLowerCase() === code.toLowerCase());
-      if (!match) {
+      const row = Array.isArray(body) ? body[0] : null;
+      if (!row) {
         toast.error(`No item found with barcode "${code}".`);
         return;
       }
-      const item = mapModalItem(match);
+      const item = mapModalItem(row);
       onItemFound(item);
       toast.success(`Item selected: ${item.itemName}`);
     } catch {
@@ -167,6 +206,15 @@ function BarcodeScannerBar({
       setValue("");
       setScanning(false);
       inputRef.current?.focus();
+    }
+  };
+
+  const handleCameraScan = async () => {
+    try {
+      const v = await scanBarcodeWithCamera();
+      if (v) await handleScan(v);
+    } catch (e: any) {
+      if (!/cancel/i.test(String(e?.message || e))) toast.error(e?.message || "Camera scan failed.");
     }
   };
 
@@ -190,6 +238,12 @@ function BarcodeScannerBar({
               ? <span className="size-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
               : <QrCodeIcon className="size-3.5" />}
           </Button>
+          {isNativeApp() && (
+            <Button type="button" isIcon variant="outlined" className="size-7 rounded"
+              title="Scan with camera" disabled={scanning} onClick={handleCameraScan}>
+              <CameraIcon className="size-3.5" />
+            </Button>
+          )}
         </div>
       </div>
     </div>
@@ -295,46 +349,95 @@ function BarcodeGenerateBox({
   );
 }
 
-// ── Item pick modal ───────────────────────────────────────────────────────
+// ── Item pick modal (server search + local instant filter + cache + load more) ──
 function ItemPickModal({
-  isOpen, onClose, onPick,
+  isOpen, onClose, onPick, variantFields, refreshKey,
 }: {
   isOpen: boolean;
   onClose: () => void;
   onPick: (item: ModalItem) => void;
+  variantFields: string[];
+  refreshKey: number;
 }) {
   const [query, setQuery] = useState("");
-  const [dq, setDq] = useState("");
-  const [items, setItems] = useState<ModalItem[]>([]);
+  const [rows, setRows] = useState<ModalItem[]>([]);
+  const [baseRows, setBaseRows] = useState<ModalItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [limit, setLimit] = useState(MODAL_LIMIT);
 
-  useEffect(() => {
-    const t = setTimeout(() => setDq(query), 300);
-    return () => clearTimeout(t);
-  }, [query]);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reqIdRef = useRef(0);
+  const cacheRef = useRef<Map<string, ModalItem[]>>(new Map());
 
-  const load = useCallback(async () => {
+  const fetchRows = useCallback(async (term: string, lim: number) => {
+    const reqId = ++reqIdRef.current;
+    const key = `${term.toLowerCase()}|${lim}`;
+    const cached = cacheRef.current.get(key);
+    if (cached) {
+      setRows(cached);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      let rows: any = [];
-      if (dq) {
-        const res: any = await Get("pos/purchse-item-search/", { query: dq });
-        rows = res?.data ?? res ?? [];
-        if (!Array.isArray(rows)) rows = rows?.results ?? [];
-      } else {
-        const res: any = await Get("pos/purchase-item-all/");
-        rows = res?.data ?? res ?? [];
-        if (!Array.isArray(rows)) rows = rows?.results ?? [];
-      }
-      setItems(rows.map(mapModalItem));
+      const res: any = await Get("pos/purchse-item-search/", { query: term, limit: lim });
+      if (reqId !== reqIdRef.current) return;
+      const body = res?.data ?? res;
+      const list: any[] = Array.isArray(body) ? body : (body?.results ?? []);
+      const mapped = list.map(mapModalItem);
+      if (cacheRef.current.size > 100) cacheRef.current.clear();
+      cacheRef.current.set(key, mapped);
+      if (!term && lim === MODAL_LIMIT) setBaseRows(mapped);
+      setRows(mapped);
     } catch {
-      toast.error("Failed to load items.");
+      if (reqId === reqIdRef.current && !term) toast.error("Failed to load items.");
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, [dq]);
+  }, []);
 
-  useEffect(() => { if (isOpen) load(); }, [isOpen, dq, load]);
+  // page load / barcode save pe pehli 50 rows (poore items nahi)
+  useEffect(() => {
+    cacheRef.current.clear();
+    fetchRows("", MODAL_LIMIT);
+  }, [refreshKey, fetchRows]);
+
+  // modal khulte hi turant dikhao + background me fresh data
+  useEffect(() => {
+    if (!isOpen) return;
+    setQuery("");
+    setLimit(MODAL_LIMIT);
+    setRows(baseRows);
+    cacheRef.current.clear();
+    fetchRows("", MODAL_LIMIT);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  const localFilter = (term: string) => {
+    const tokens = term.toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return baseRows;
+    return baseRows.filter((r) => {
+      const text = `${r.itemName} ${r.hsnCode} ${r.purchasePrice} ${r.size} ${r.color} ${r.barcode} ${r.srno}`.toLowerCase();
+      return tokens.every((t) => text.includes(t));
+    });
+  };
+
+  const handleSearch = (term: string) => {
+    setQuery(term);
+    setLimit(MODAL_LIMIT);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    const clean = term.trim();
+
+    const cached = cacheRef.current.get(`${clean.toLowerCase()}|${MODAL_LIMIT}`);
+    if (cached) {
+      reqIdRef.current++;
+      setLoading(false);
+      setRows(cached);
+      return;
+    }
+    setRows(localFilter(clean));
+    timerRef.current = setTimeout(() => fetchRows(clean, MODAL_LIMIT), SEARCH_DEBOUNCE_MS);
+  };
 
   return (
     <Transition appear show={isOpen} as={Fragment}>
@@ -352,36 +455,42 @@ function ItemPickModal({
               className="w-full max-w-5xl overflow-hidden rounded-2xl bg-white shadow-2xl dark:bg-dark-700"
             >
               <div className="flex items-center justify-between bg-primary px-5 py-4">
-                <h3 className="text-base font-bold text-white">Select Item</h3>
+                <div>
+                  <h3 className="text-base font-bold text-white">Select Item</h3>
+                  <p className="mt-0.5 text-xs text-white/70">
+                    {rows.length}{rows.length >= limit ? "+" : ""} items
+                    {loading && " · Searching…"}
+                  </p>
+                </div>
                 <Button onClick={onClose} variant="flat" isIcon className="size-8 rounded-full text-white hover:bg-white/10">
                   <XMarkIcon className="size-5" />
                 </Button>
               </div>
               <div className="border-b border-gray-200 px-5 py-3 dark:border-dark-500">
-                <Input value={query} onChange={(e) => setQuery(e.target.value)}
+                <Input value={query} onChange={(e) => handleSearch(e.target.value)}
                   prefix={<MagnifyingGlassIcon className="size-4" />}
-                  placeholder="Search item, HSN, barcode…"
+                  placeholder="Search item, HSN, barcode, variant…"
                   classNames={{ input: "h-9 text-sm" }} autoFocus
                 />
               </div>
               <div className="max-h-[55vh] overflow-y-auto overflow-x-auto">
-                {loading ? (
+                {loading && rows.length === 0 ? (
                   <div className="flex items-center justify-center py-16">
                     <div className="size-8 animate-spin rounded-full border-2 border-primary border-t-transparent" />
                   </div>
-                ) : items.length === 0 ? (
+                ) : rows.length === 0 ? (
                   <div className="py-16 text-center text-sm text-gray-400">No items found.</div>
                 ) : (
                   <table className="w-full text-sm">
                     <thead className="sticky top-0 bg-gray-100 dark:bg-dark-800">
                       <tr>
-                        {["Item Name", "HSN", "Barcode", "Size", "Color", "Sr No", "Unit", "Tax%", "Price", ""].map((h) => (
+                        {["Item Name", "HSN", "Barcode", ...variantFields.map((f) => VARIANT_LABELS[f] ?? f), "Unit", "Tax%", "Price", ""].map((h) => (
                           <th key={h} className="whitespace-nowrap px-4 py-2.5 text-left text-xs font-semibold uppercase text-gray-600 dark:text-dark-200">{h}</th>
                         ))}
                       </tr>
                     </thead>
                     <tbody>
-                      {items.map((item) => (
+                      {rows.map((item) => (
                         <tr key={`${item.itemId}-${item.id}`}
                           className="border-t border-gray-100 hover:bg-gray-50 dark:border-dark-600 dark:hover:bg-dark-600">
                           <td className="px-4 py-2.5 font-medium text-gray-800 dark:text-dark-100">{item.itemName}</td>
@@ -390,9 +499,9 @@ function ItemPickModal({
                             {item.barcode || "—"}
                             {item.barcode && <CheckCircleIcon className="ml-1 inline size-3.5 text-emerald-500" />}
                           </td>
-                          <td className="px-4 py-2.5 text-gray-600 dark:text-dark-200">{item.size || "—"}</td>
-                          <td className="px-4 py-2.5 text-gray-600 dark:text-dark-200">{item.color || "—"}</td>
-                          <td className="px-4 py-2.5 text-gray-600 dark:text-dark-200">{item.srno || "—"}</td>
+                          {variantFields.map((f) => (
+                            <td key={f} className="px-4 py-2.5 text-gray-600 dark:text-dark-200">{(item as any)[f] || "—"}</td>
+                          ))}
                           <td className="px-4 py-2.5 text-gray-600 dark:text-dark-200">{item.unit}</td>
                           <td className="px-4 py-2.5"><Badge color="warning" variant="soft" className="text-xs">{item.taxSlab}%</Badge></td>
                           <td className="px-4 py-2.5 tabular-nums font-medium text-gray-700 dark:text-dark-200">₹{round2(item.purchasePrice).toFixed(2)}</td>
@@ -406,6 +515,19 @@ function ItemPickModal({
                       ))}
                     </tbody>
                   </table>
+                )}
+                {rows.length >= limit && (
+                  <div className="flex justify-center border-t border-gray-100 py-3 dark:border-dark-600">
+                    <Button type="button" variant="outlined" className="h-8 px-5 text-xs"
+                      disabled={loading}
+                      onClick={() => {
+                        const next = limit + MODAL_LIMIT;
+                        setLimit(next);
+                        fetchRows(query.trim(), next);
+                      }}>
+                      Load more
+                    </Button>
+                  </div>
                 )}
               </div>
               <div className="flex justify-end border-t border-gray-200 px-5 py-3 dark:border-dark-500">
@@ -429,6 +551,7 @@ export default function NewPurchasePage() {
   const isEmployee = role === "employee";
   const { canAdd } = usePermission("/Addpurchaseitem");
   const canManageBarcode = isSuperAdmin || (isEmployee && canAdd);
+  const taxAccounts = useTaxAccounts();
 
   const { checkLocation, isLoading: locationLoading } = useBranchLocationCheck();
 
@@ -436,8 +559,12 @@ export default function NewPurchasePage() {
   const [cashAccounts, setCashAccounts] = useState<AccountOption[]>([]);
   const [bankAccounts, setBankAccounts] = useState<AccountOption[]>([]);
 
+  const [branchType, setBranchType] = useState<string | null>(null);
+  const variantFields = VARIANT_BY_BRANCH[branchType || ""] || [];
+
   const [curItem, setCurItem] = useState<ModalItem | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [modalRefreshKey, setModalRefreshKey] = useState(0);
 
   const [existingBarcode, setExistingBarcode] = useState("");
   const [barcodeMode, setBarcodeMode] = useState<"manual" | "autogenerate">("manual");
@@ -457,7 +584,7 @@ export default function NewPurchasePage() {
         date: today, terms: null, account: null, partyName: null,
         purchaseBillNo: "", billNo: "", dueDate: "", narration: "",
         freightCharge: "", otherExpense: "", roundAmount: "",
-        curQty: "", curAltQty: "", curPrice: "", curDiscount: "",
+        curHsn: "", curQty: "", curAltQty: "", curPrice: "", curDiscount: "",
       },
       mode: "onTouched",
     });
@@ -473,6 +600,14 @@ export default function NewPurchasePage() {
   const partyVal = watch("partyName");
 
   const barcodePending = canManageBarcode && !!curItem && !existingBarcode && !barcodeSaved;
+
+  // branch type (modal variant columns)
+  useEffect(() => {
+    Get("pos/user-branch/").then((res: any) => {
+      const b = (res?.data ?? res)?.branch_type?.toLowerCase();
+      if (b) setBranchType(b);
+    }).catch(() => toast.error("Failed to load branch info."));
+  }, []);
 
   // initial data
   useEffect(() => {
@@ -530,12 +665,18 @@ export default function NewPurchasePage() {
 
   const resetCurrentRow = () => {
     setCurItem(null);
-    setValue("curQty", ""); setValue("curAltQty", ""); setValue("curPrice", ""); setValue("curDiscount", "");
+    setValue("curHsn", ""); setValue("curQty", ""); setValue("curAltQty", ""); setValue("curPrice", ""); setValue("curDiscount", "");
     setExistingBarcode(""); setBarcodeValue(""); setBarcodeMode("manual"); setBarcodeSaved(false);
+  };
+
+  const openItemModal = () => {
+    if (!branchType) { toast.error("Please wait, loading branch info..."); return; }
+    setModalOpen(true);
   };
 
   const handlePickItem = (item: ModalItem) => {
     setCurItem(item);
+    setValue("curHsn", item.hsnCode);
     setValue("curPrice", String(item.purchasePrice));
     setValue("curQty", "");
     setValue("curAltQty", "");
@@ -550,6 +691,15 @@ export default function NewPurchasePage() {
   const handleScannedItem = (item: ModalItem) => {
     if (!partyVal) { toast.error("Select Party Name first."); return; }
     handlePickItem(item);
+    const hasBarcode = !!item.barcode && item.barcode.trim() !== "";
+    // barcode nahi hai to barcode box me, warna qty me cursor
+    setTimeout(() => {
+      if (!hasBarcode && canManageBarcode) {
+        const bc = document.querySelector<HTMLInputElement>('input[placeholder="Scan or type barcode"]');
+        if (bc) { bc.focus(); return; }
+      }
+      document.querySelector<HTMLInputElement>('[data-qty-input="true"]')?.focus();
+    }, 150);
   };
 
   const handleGenerateBarcode = async () => {
@@ -581,6 +731,7 @@ export default function NewPurchasePage() {
       await Put(`pos/barcodes/update/${curItem.id}/`, { barcode: barcodeValue });
       setBarcodeSaved(true);
       setExistingBarcode(barcodeValue);
+      setModalRefreshKey((k) => k + 1); // naya barcode modal/scanner me bhi dikhe
       toast.success('Barcode saved! Now click "Add".');
     } catch (e: any) {
       toast.error(e?.response?.data?.message ?? "Failed to save barcode.");
@@ -598,6 +749,7 @@ export default function NewPurchasePage() {
     const price = Number(curPrice);
     if (!qty || qty <= 0) { toast.error("Enter a valid quantity."); return; }
     if (!price || price <= 0) { toast.error("Enter a valid price."); return; }
+    if (!curItem.unit) { toast.error("Select unit."); return; }
 
     if (canManageBarcode && !existingBarcode) {
       if (!barcodeValue) { toast.error("Please generate or enter a barcode first."); return; }
@@ -605,6 +757,7 @@ export default function NewPurchasePage() {
     }
 
     const finalBarcode = barcodeValue || existingBarcode || "";
+    const finalHsn = watch("curHsn") ?? curItem.hsnCode;
     setIsAddingItem(true);
     try {
       const res: any = await Post("pos/purchase-item-tax/", {
@@ -620,7 +773,7 @@ export default function NewPurchasePage() {
         itemId: curItem.itemId,
         variantId: curItem.id,
         itemName: curItem.itemName,
-        hsnCode: curItem.hsnCode,
+        hsnCode: finalHsn,
         quantity: round2(qty),
         altQuantity: round2(watch("curAltQty") || 0),
         price: round2(price),
@@ -652,6 +805,17 @@ export default function NewPurchasePage() {
 
     setSaving(true);
     try {
+      // Cash/Bank account me balance check
+      const accountId = Number(values.account?.id);
+      if (accountId) {
+        const accRes: any = await Get(`pos/account-check/${accountId}/`, { required_amount: grandTotal });
+        const acc = accRes?.data ?? accRes;
+        if (acc?.show_alert) {
+          toast.error(acc.alert_message);
+          return;
+        }
+      }
+
       const payload: any = {
         billNo: values.billNo,
         date: values.date,
@@ -691,17 +855,29 @@ export default function NewPurchasePage() {
       toast.success("Purchase saved successfully.");
       navigate("/Addpurchaseitem");
     } catch (e: any) {
-      const d = e?.response?.data;
-      toast.error(
-        d?.non_field_errors?.[0] ??
-        d?.detail ??
-        Object.values(d ?? {}).flat().join(", ") ??
-        "Failed to save purchase."
-      );
+      if (e?.response) toast.error(extractErrorMessage(e.response.data));
+      else if (e?.request) toast.error("Network error. Please check your connection and try again.");
+      else toast.error("Something went wrong. Please try again.");
     } finally {
       setSaving(false);
     }
   };
+
+  const summaryRows: any[] = [
+    { label: "Total Basic", value: totals.totalBasic.toFixed(2) },
+    { label: "Total Discount", value: totals.totalDiscount.toFixed(2) },
+    { label: "Taxable Value", value: round2(totals.totalBasic - totals.totalDiscount).toFixed(2) },
+    ...(totals.totalCgst > 0 || totals.totalSgst > 0 ? [
+      { label: "CGST", sub: `→ ${taxAccounts.PURCHASE_CGST?.account_name || "Purchase CGST"} (Debit)`, value: totals.totalCgst.toFixed(2) },
+      { label: "SGST", sub: `→ ${taxAccounts.PURCHASE_SGST?.account_name || "Purchase SGST"} (Debit)`, value: totals.totalSgst.toFixed(2) },
+    ] : totals.totalIgst > 0 ? [
+      { label: "IGST", sub: `→ ${taxAccounts.PURCHASE_IGST?.account_name || "Purchase IGST"} (Debit)`, value: totals.totalIgst.toFixed(2) },
+    ] : [{ label: "Total Tax", value: totals.totalTax.toFixed(2) }]),
+    { label: "Net (incl. Tax)", value: totals.totalNet.toFixed(2), bold: true },
+    { label: "Freight", value: freight.toFixed(2) },
+    { label: "Other Exp", value: other.toFixed(2) },
+    { label: "Round Off", value: roundAmt.toFixed(2) },
+  ];
 
   return (
     <Page title="New Purchase Entry">
@@ -813,12 +989,12 @@ export default function NewPurchasePage() {
                   <h4 className="text-sm font-semibold text-primary-600 dark:text-primary-400">Item Entry</h4>
                 </div>
                 <div className="flex items-center gap-3">
-                  <div className="max-w-[300px] min-w-[200px]">
+                  <div className="max-w-[340px] min-w-[200px]">
                     <BarcodeScannerBar disabled={!partyVal} onItemFound={handleScannedItem} />
                   </div>
                   <Button type="button" color="primary" variant="soft"
                     className="h-8 gap-2 rounded-lg px-3 text-xs shrink-0"
-                    onClick={() => setModalOpen(true)}>
+                    onClick={openItemModal}>
                     <MagnifyingGlassIcon className="size-3.5" /> Select Item
                   </Button>
                 </div>
@@ -838,8 +1014,8 @@ export default function NewPurchasePage() {
                     </div>
                     <div>
                       <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">HSN</label>
-                      <input value={curItem.hsnCode || "—"} disabled
-                        className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100" />
+                      <input {...register("curHsn")} placeholder="HSN"
+                        className="h-9 w-full rounded-lg border border-gray-300 bg-white px-3 text-sm transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30 dark:border-dark-500 dark:bg-dark-800 dark:text-dark-100" />
                     </div>
                     <div>
                       <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">Unit</label>
@@ -854,7 +1030,7 @@ export default function NewPurchasePage() {
                     <div>
                       <label className="mb-1 block text-sm font-semibold text-gray-700 dark:text-dark-200">Details</label>
                       <input
-                        value={[curItem.size, curItem.color, curItem.srno].filter(Boolean).join(" · ") || "—"}
+                        value={variantFields.map((f) => (curItem as any)[f]).filter(Boolean).join(" · ") || "—"}
                         disabled
                         className="h-9 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 text-sm text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-dark-100" />
                     </div>
@@ -880,6 +1056,7 @@ export default function NewPurchasePage() {
                       Qty <span className="text-red-500">*</span>
                     </label>
                     <input {...register("curQty")} type="number" step="0.001" min="0"
+                      data-qty-input="true"
                       disabled={!curItem} placeholder="0"
                       className="h-9 w-full rounded-lg border border-gray-300 bg-white px-3 text-sm transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:cursor-not-allowed disabled:bg-gray-100 dark:border-dark-500 dark:bg-dark-800 dark:text-dark-100 dark:disabled:bg-dark-600" />
                   </div>
@@ -1075,27 +1252,14 @@ export default function NewPurchasePage() {
                 )}
               </div>
               <div className="space-y-2 text-sm">
-                {[
-                  { label: "Total Basic", value: totals.totalBasic.toFixed(2) },
-                  { label: "Total Discount", value: totals.totalDiscount.toFixed(2) },
-                  { label: "Taxable Value", value: round2(totals.totalBasic - totals.totalDiscount).toFixed(2) },
-                  ...(totals.totalCgst > 0 ? [
-                    { label: "CGST", value: totals.totalCgst.toFixed(2) },
-                    { label: "SGST", value: totals.totalSgst.toFixed(2) },
-                  ] : totals.totalIgst > 0 ? [
-                    { label: "IGST", value: totals.totalIgst.toFixed(2) },
-                  ] : [{ label: "Total Tax", value: totals.totalTax.toFixed(2) }]),
-                  { label: "Net (incl. Tax)", value: totals.totalNet.toFixed(2), bold: true },
-                  { label: "Freight", value: freight.toFixed(2) },
-                  { label: "Other Exp", value: other.toFixed(2) },
-                  { label: "Round Off", value: roundAmt.toFixed(2) },
-                ].map(({ label, value, bold }: any) => (
+                {summaryRows.map(({ label, value, bold, sub }: any) => (
                   <div key={label} className={clsx(
                     "flex items-center justify-between py-1.5",
                     bold ? "border-y border-primary/20 font-semibold" : "border-b border-gray-100 dark:border-dark-600",
                   )}>
                     <span className={bold ? "text-gray-700 dark:text-dark-100" : "text-gray-500 dark:text-dark-300"}>
                       {label}
+                      {sub && <span className="block text-[10px] text-primary-600 dark:text-primary-400">{sub}</span>}
                     </span>
                     <span className={bold ? "text-primary-700 dark:text-primary-300" : "text-gray-600 dark:text-dark-200"}>
                       ₹{value}
@@ -1121,7 +1285,7 @@ export default function NewPurchasePage() {
             <TrashIcon className="size-4" /> Clear All
           </Button>
           <Button type="button" variant="outlined" className="h-9 gap-2 rounded-lg px-4 text-sm"
-            onClick={() => navigate("/purchase-entry")}>
+            onClick={() => navigate("/Addpurchaseitem")}>
             <ArrowLeftIcon className="size-4" /> Cancel
           </Button>
           <Button type="submit" color="primary" className="h-9 gap-2 rounded-lg px-8 text-sm font-semibold"
@@ -1137,6 +1301,8 @@ export default function NewPurchasePage() {
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
         onPick={handlePickItem}
+        variantFields={variantFields}
+        refreshKey={modalRefreshKey}
       />
     </Page>
   );

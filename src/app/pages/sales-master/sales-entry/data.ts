@@ -16,6 +16,8 @@ export interface SaleItem {
   unit: string;
   unitSupportsFractional: boolean;
   taxPercent: number;
+  srno?: string;
+  warrantydate?: string;
 }
 
 export interface Customer {
@@ -109,6 +111,19 @@ export const MODAL_PAGE_SIZE = 50;
 export const SEARCH_DEBOUNCE_MS = 150;
 export const CACHE_TTL_MS = 30000;
 
+// ── Helpers ───────────────────────────────────────────────────────────────
+// Handles whatever the DatePicker returns (string / Date / Date[]) → "YYYY-MM-DD"
+export function toIsoDate(v: unknown): string {
+  const d = Array.isArray(v) ? v[0] : v;
+  if (!d) return "";
+  if (typeof d === "string") return d.slice(0, 10);
+  if (d instanceof Date && !Number.isNaN(d.getTime())) {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  return "";
+}
+
 // ── Mappers ────────────────────────────────────────────────────────────────
 export function mapApiSaleItem(raw: any): SaleItem {
   const variantId = Number(raw.id ?? 0);
@@ -132,6 +147,8 @@ export function mapApiSaleItem(raw: any): SaleItem {
     stock: Number(raw.current_stock ?? raw.stock ?? 0),
     unit: String(raw.unit ?? raw.unit_name ?? "pc"),
     unitSupportsFractional,
+    srno: raw.srno ? String(raw.srno) : "—",
+    warrantydate: raw.warrantydate ? String(raw.warrantydate) : "—",
     taxPercent: Number(
       String(raw.taxSlab ?? raw.tax_percent ?? raw.gst ?? "0").replace("%", ""),
     ),

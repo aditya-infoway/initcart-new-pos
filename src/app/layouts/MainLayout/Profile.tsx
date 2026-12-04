@@ -162,7 +162,7 @@ export function Profile() {
                 </Link>
 
                 {/* 👇 ADMIN SETTINGS — sirf superadmin ko dikhe */}
-                {isSuperAdmin && (
+                
                   <Link
                     to="/settings/adminsettings"
                     onClick={() => close()}
@@ -180,7 +180,7 @@ export function Profile() {
                       </p>
                     </div>
                   </Link>
-                )}
+               
 
                 {/* Logout */}
                 <div className="px-4 pt-3">
