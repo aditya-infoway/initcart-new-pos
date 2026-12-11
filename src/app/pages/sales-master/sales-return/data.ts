@@ -1,4 +1,4 @@
-// src/app/pages/sales-master/sales-return/data.ts
+// src/app/pages/sales-master/sales-return/data.ts(theme)
 
 export interface SalesReturnRecord {
   id: number;
@@ -90,7 +90,7 @@ export function mapBillReturnItem(raw: any, returnType: string): BillReturnItem 
     basic_amount: Number(raw.basic_amount ?? 0),
     tax_amount: Number(raw.tax_amount ?? 0),
     net_amount: Number(raw.net_amount ?? 0),
-    unit: String(raw.unit ?? "Pcs"),
+    unit: String(raw.unit || "Pcs"),
   };
 }
 

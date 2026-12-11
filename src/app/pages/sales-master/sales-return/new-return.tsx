@@ -1,10 +1,10 @@
-// src/app/pages/sales-master/sales-return/new.tsx
+// src/app/pages/sales-master/sales-return/new.tsx(theme)
 import {
   Dialog, DialogPanel, Transition, TransitionChild,
 } from "@headlessui/react";
 import {
   ArrowLeftIcon, BanknotesIcon, BuildingLibraryIcon,
-  CheckCircleIcon, ChevronDownIcon, ChevronUpIcon,
+  CheckCircleIcon, ChevronDownIcon, ChevronUpIcon, ClockIcon,
   DocumentTextIcon, MagnifyingGlassIcon, MapPinIcon,
   PhoneIcon, TrashIcon, UserIcon, XMarkIcon,
 } from "@heroicons/react/24/outline";
@@ -64,6 +64,12 @@ const REASON_OPTIONS = [
 ];
 
 const today = new Date().toISOString().split("T")[0];
+
+const inr = (v: number | string) =>
+  `₹${Number(v || 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 
 // ── Bill Search Modal (with Load More) ─────────────────────────────────────
 function BillSearchModal({
@@ -267,12 +273,12 @@ function BillSummaryPanel({ summary }: { summary: BillSummary }) {
     <div className="overflow-hidden rounded-2xl border border-emerald-200 bg-emerald-50 dark:border-emerald-500/20 dark:bg-emerald-500/10">
       <div className="grid grid-cols-2 divide-x divide-emerald-200 sm:grid-cols-4 dark:divide-emerald-500/20">
         {[
-          { label: "Bill Total", value: `₹${summary.grand_total.toFixed(2)}`, color: "text-emerald-700 dark:text-emerald-300" },
-          { label: "Received", value: `₹${summary.total_paid.toFixed(2)}`, color: "text-blue-600 dark:text-blue-400" },
-          { label: "Returned", value: `₹${summary.total_returned.toFixed(2)}`, color: "text-amber-600 dark:text-amber-400" },
+          { label: "Bill Total", value: inr(summary.grand_total), color: "text-emerald-700 dark:text-emerald-300" },
+          { label: "Received", value: inr(summary.total_paid), color: "text-blue-600 dark:text-blue-400" },
+          { label: "Returned", value: inr(summary.total_returned), color: "text-amber-600 dark:text-amber-400" },
           {
             label: "Pending",
-            value: summary.pending_amount <= 0 ? "✓ Fully Settled" : `₹${summary.pending_amount.toFixed(2)}`,
+            value: summary.pending_amount <= 0 ? "✓ Fully Settled" : inr(summary.pending_amount),
             color: summary.pending_amount <= 0 ? "text-emerald-600" : "text-error-600 dark:text-error-400",
           },
         ].map(({ label, value, color }) => (
@@ -298,7 +304,10 @@ function BillSummaryPanel({ summary }: { summary: BillSummary }) {
             onClick={() => setShowHistory((v) => !v)}
             className="flex w-full items-center justify-between border-t border-emerald-200 px-4 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/10"
           >
-            <span>Receipt & Return History ({summary.payment_history.length} entries)</span>
+            <span className="flex items-center gap-2">
+              <ClockIcon className="size-3.5" />
+              Receipt & Return History ({summary.payment_history.length} entries)
+            </span>
             {showHistory ? <ChevronUpIcon className="size-3.5" /> : <ChevronDownIcon className="size-3.5" />}
           </button>
           {showHistory && (
@@ -342,7 +351,11 @@ function BillSummaryPanel({ summary }: { summary: BillSummary }) {
                               ? "success"
                               : e.entry_type === "Return"
                                 ? "warning"
-                                : "info"
+                                : e.type === "SCR"
+                                  ? "secondary"
+                                  : e.type === "SBR"
+                                    ? "info"
+                                    : "success"
                           }
                           variant="soft"
                           className="text-[10px]"
@@ -361,7 +374,8 @@ function BillSummaryPanel({ summary }: { summary: BillSummary }) {
                               : "text-blue-600",
                         )}
                       >
-                        {e.entry_type === "Sale" ? "+" : "−"}₹{e.amount.toFixed(2)}
+                        {e.entry_type === "Sale" ? "+" : "−"}
+                        {inr(e.amount)}
                       </td>
                       <td className="max-w-[150px] truncate px-3 py-2 text-gray-500 dark:text-dark-300">
                         {e.narration || "—"}
@@ -369,6 +383,23 @@ function BillSummaryPanel({ summary }: { summary: BillSummary }) {
                     </tr>
                   ))}
                 </tbody>
+                <tfoot className="border-t border-emerald-300 bg-emerald-100 font-semibold dark:border-emerald-500/20 dark:bg-emerald-500/10">
+                  {[
+                    { label: "Bill Total", value: summary.grand_total, color: "text-emerald-700 dark:text-emerald-300" },
+                    { label: "Total Settled (Received + Returned)", value: settled, color: "text-blue-700 dark:text-blue-300" },
+                    {
+                      label: "Pending Amount",
+                      value: summary.pending_amount,
+                      color: summary.pending_amount <= 0 ? "text-emerald-700" : "text-error-600",
+                    },
+                  ].map((r) => (
+                    <tr key={r.label}>
+                      <td colSpan={4} className="px-3 py-2 text-right text-gray-700 dark:text-dark-200">{r.label}</td>
+                      <td className={clsx("px-3 py-2 tabular-nums", r.color)}>{inr(r.value)}</td>
+                      <td />
+                    </tr>
+                  ))}
+                </tfoot>
               </table>
             </div>
           )}
@@ -392,7 +423,7 @@ export default function NewSalesReturnPage() {
   const [saving, setSaving] = useState(false);
   const [cashAccounts, setCashAccounts] = useState<AccountOption[]>([]);
   const [bankAccounts, setBankAccounts] = useState<AccountOption[]>([]);
-  const [reasonObj, setReasonObj] = useState(REASON_OPTIONS[0] as any);
+  const [reasonObj, setReasonObj] = useState<any>(null);
 
   const {
     control,
@@ -433,35 +464,28 @@ export default function NewSalesReturnPage() {
         setReturnNo(b?.voucher_no ?? "Auto");
       })
       .catch(() => toasterrormsg("Failed to generate return number."));
-
-    Get("pos/account-terms-type/", { terms: "Cash" })
-      .then((res: any) => {
-        const b = res?.data ?? res;
-        setCashAccounts(
-          (Array.isArray(b) ? b : b?.results ?? []).map((a: any) => ({
-            id: a.id,
-            label: a.account_name,
-          })),
-        );
-      })
-      .catch(() => { });
-
-    Get("pos/account-terms-type/", { terms: "Bank" })
-      .then((res: any) => {
-        const b = res?.data ?? res;
-        setBankAccounts(
-          (Array.isArray(b) ? b : b?.results ?? []).map((a: any) => ({
-            id: a.id,
-            label: a.account_name,
-          })),
-        );
-      })
-      .catch(() => { });
   }, []);
+
+  useEffect(() => {
+    if (termsLabel !== "Cash" && termsLabel !== "Bank") return;
+    const setList = termsLabel === "Cash" ? setCashAccounts : setBankAccounts;
+    Get("pos/account-terms-type/", { terms: termsLabel.toLowerCase() })
+      .then((res: any) => {
+        const b = res?.data ?? res;
+        setList(
+          (Array.isArray(b) ? b : b?.results ?? []).map((a: any) => ({
+            id: a.id,
+            label: a.account_name,
+          })),
+        );
+      })
+      .catch(() => {});
+  }, [termsLabel]);
 
   const fetchBillDetails = useCallback(
     async (billNo: string, type = "Partial") => {
       setLoadingBill(true);
+      setBillSummary(null);
       try {
         const res: any = await Get(
           `pos/sales-bill-details/${encodeURIComponent(billNo)}/`,
@@ -523,40 +547,30 @@ export default function NewSalesReturnPage() {
     [selectedBill, fetchBillDetails, setValue],
   );
 
+  const applyItems = (items: BillReturnItem[]) => {
+    setBillItems(items);
+    const allFull =
+      items.length > 0 && items.every((i) => i.return_quantity === i.max_quantity);
+    setValue("returnType", allFull ? "Full" : "Partial");
+  };
+
   const updateQty = (id: number, qty: number) => {
-    setBillItems((prev) => {
-      const item = prev.find((i) => i.id === id);
-      if (item && qty > item.max_quantity) {
-        toasterrormsg(`Maximum return quantity is ${item.max_quantity}`);
-        return prev;
-      }
-      const updated = prev.map((i) =>
-        i.id === id
-          ? {
-            ...i,
-            return_quantity: Math.max(
-              0,
-              Math.min(qty, i.max_quantity),
-            ),
-          }
-          : i,
-      );
-      const allFull = updated.every(
-        (i) => i.return_quantity === i.max_quantity,
-      );
-      if (allFull && returnType !== "Full") setValue("returnType", "Full");
-      else if (!allFull && returnType === "Full")
-        setValue("returnType", "Partial");
-      return updated;
-    });
+    const item = billItems.find((i) => i.id === id);
+    if (!item) return;
+    if (qty < 0) {
+      toasterrormsg("Quantity cannot be negative");
+      return;
+    }
+    if (qty > item.max_quantity) {
+      toasterrormsg(`Maximum return quantity is ${item.max_quantity}`);
+      return;
+    }
+    applyItems(billItems.map((i) => (i.id === id ? { ...i, return_quantity: qty } : i)));
   };
 
   const selectAll = (checked: boolean) =>
-    setBillItems((prev) =>
-      prev.map((i) => ({
-        ...i,
-        return_quantity: checked ? i.max_quantity : 0,
-      })),
+    applyItems(
+      billItems.map((i) => ({ ...i, return_quantity: checked ? i.max_quantity : 0 })),
     );
 
   const totals = useMemo(() => calcReturnTotals(billItems), [billItems]);
@@ -854,11 +868,10 @@ export default function NewSalesReturnPage() {
                     data={REASON_OPTIONS}
                     displayField="label"
                     searchFields={["label"]}
-                    value={reasonObj.id ? reasonObj : null}
+                    value={reasonObj}
                     onChange={(item: any) => {
-                      const selected = item ?? REASON_OPTIONS[0];
-                      setReasonObj(selected);
-                      setValue("reason", selected.id, { shouldValidate: true });
+                      setReasonObj(item);
+                      setValue("reason", item?.id ?? "", { shouldValidate: true });
                     }}
                     placeholder="Select Reason *"
                     error={errors.reason?.message}
@@ -951,6 +964,11 @@ export default function NewSalesReturnPage() {
                       {billItems.length} items
                     </span>
                   )}
+                  {selectedBill && (
+                    <span className="text-xs text-gray-500 dark:text-dark-300">
+                      Bill Date: {formatDateDDMMYYYY(selectedBill.date)} | Total: {inr(selectedBill.grand_total)}
+                    </span>
+                  )}
                 </div>
                 {billItems.length > 0 && (
                   <label className="flex cursor-pointer items-center gap-2 text-xs text-gray-600 dark:text-dark-200">
@@ -963,8 +981,9 @@ export default function NewSalesReturnPage() {
                 )}
               </div>
               {loadingBill ? (
-                <div className="flex items-center justify-center py-16">
+                <div className="flex flex-col items-center gap-2 py-16">
                   <div className="size-8 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                  <p className="text-sm text-gray-500">Loading bill details…</p>
                 </div>
               ) : !selectedBill ? (
                 <div className="py-14 text-center">
@@ -1002,6 +1021,11 @@ export default function NewSalesReturnPage() {
                       </tr>
                     </thead>
                     <tbody>
+                      {billItems.length === 0 && (
+                        <tr>
+                          <td colSpan={11} className="p-8 text-center text-gray-400">No items found</td>
+                        </tr>
+                      )}
                       {billItems.map((item) => (
                         <tr
                           key={item.id}
